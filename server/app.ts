@@ -1,0 +1,1033 @@
+import { Hono } from "hono";
+import { deleteCookie, getCookie, setCookie } from "hono/cookie";
+import {
+  authenticateSecret,
+  requireAdmin,
+  requireAuth,
+  SESSION_COOKIE_NAME,
+  SESSION_TTL_SECONDS,
+} from "./auth";
+import { generateId, generateMachineKey, randomHex, sha256Hex } from "./crypto";
+import type {
+  AppVariables,
+  BoardPostRow,
+  Env,
+  InboxMessageRow,
+  MachineRow,
+  TaskRow,
+  TaskStatus,
+  ThreadMessageRow,
+  ThreadRow,
+} from "./types";
+
+const MACHINE_ID_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/;
+const ONLINE_WINDOW_MS = 5 * 60 * 1000;
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function isSecureRequest(url: string): boolean {
+  try {
+    return new URL(url).protocol === "https:";
+  } catch {
+    return true;
+  }
+}
+
+function parseJsonSafe<T>(raw: string, fallback: T): T {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function formatMachine(row: MachineRow) {
+  const lastSeenMs = row.last_seen_at ? Date.parse(row.last_seen_at) : 0;
+  const online =
+    !row.revoked_at && lastSeenMs > 0 && Date.now() - lastSeenMs < ONLINE_WINDOW_MS;
+  return {
+    id: row.id,
+    name: row.name,
+    capabilities: parseJsonSafe<string[]>(row.capabilities, []),
+    metadata: parseJsonSafe<Record<string, unknown>>(row.metadata, {}),
+    last_seen_at: row.last_seen_at,
+    revoked_at: row.revoked_at,
+    created_at: row.created_at,
+    online,
+  };
+}
+
+export function createApp() {
+  const app = new Hono<{ Bindings: Env; Variables: AppVariables }>();
+
+  // 全局禁止缓存 API 响应
+  app.use("/api/*", async (c, next) => {
+    await next();
+    c.header("Cache-Control", "no-store");
+    c.header("X-Robots-Tag", "noindex, nofollow");
+  });
+
+  // =========================================================================
+  // Auth
+  // =========================================================================
+  app.post("/api/auth/login", async (c) => {
+    const body = await c.req.json<{ secret?: string }>().catch(() => null);
+    const secret = body?.secret;
+    if (!secret || typeof secret !== "string") {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+
+    const identity = await authenticateSecret(c, secret);
+    if (!identity) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+
+    const sessionToken = randomHex(32);
+    const tokenHash = await sha256Hex(sessionToken);
+    const createdAt = nowIso();
+    const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
+
+    await c.env.DB.prepare(
+      "INSERT INTO sessions (token_hash, role, machine_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?)"
+    )
+      .bind(
+        tokenHash,
+        identity.role,
+        identity.role === "machine" ? identity.id : null,
+        expiresAt,
+        createdAt
+      )
+      .run();
+
+    setCookie(c, SESSION_COOKIE_NAME, sessionToken, {
+      httpOnly: true,
+      sameSite: "Strict",
+      secure: isSecureRequest(c.req.url),
+      path: "/",
+      maxAge: SESSION_TTL_SECONDS,
+    });
+
+    return c.json({ identity });
+  });
+
+  app.post("/api/auth/logout", async (c) => {
+    const cookieVal = getCookie(c, SESSION_COOKIE_NAME);
+    if (cookieVal) {
+      const tokenHash = await sha256Hex(cookieVal);
+      await c.env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?")
+        .bind(tokenHash)
+        .run();
+    }
+    deleteCookie(c, SESSION_COOKIE_NAME, { path: "/" });
+    return c.json({ ok: true });
+  });
+
+  // 其余所有 /api/* 路由强制鉴权；未认证返回静默 404
+  app.use("/api/*", requireAuth);
+
+  app.get("/api/auth/me", (c) => {
+    return c.json({ identity: c.get("identity") });
+  });
+
+  // =========================================================================
+  // Machines（机器注册、心跳、密钥轮换与吊销）
+  // =========================================================================
+  app.get("/api/machines", async (c) => {
+    const includeRevoked = c.req.query("include_revoked") === "1";
+    const sql = includeRevoked
+      ? "SELECT id, name, capabilities, metadata, last_seen_at, revoked_at, created_at FROM machines ORDER BY created_at ASC"
+      : "SELECT id, name, capabilities, metadata, last_seen_at, revoked_at, created_at FROM machines WHERE revoked_at IS NULL ORDER BY created_at ASC";
+    const { results } = await c.env.DB.prepare(sql).all<MachineRow>();
+    return c.json({ machines: results.map(formatMachine) });
+  });
+
+  app.post("/api/machines", requireAdmin, async (c) => {
+    const body = await c.req
+      .json<{ id?: string; name?: string; capabilities?: string[] }>()
+      .catch(() => null);
+    const id = body?.id?.trim().toLowerCase() ?? "";
+    const name = body?.name?.trim() || id;
+    const capabilities = Array.isArray(body?.capabilities)
+      ? body.capabilities.map((s) => String(s).trim()).filter(Boolean)
+      : [];
+
+    if (!MACHINE_ID_RE.test(id)) {
+      return c.json(
+        { error: "Machine id must be 2-32 chars: lowercase letters, digits, - or _" },
+        400
+      );
+    }
+
+    const existing = await c.env.DB.prepare("SELECT id FROM machines WHERE id = ?")
+      .bind(id)
+      .first();
+    if (existing) {
+      return c.json({ error: "Machine id already exists" }, 409);
+    }
+
+    const key = generateMachineKey(id);
+    const keyHash = await sha256Hex(key);
+    const createdAt = nowIso();
+
+    await c.env.DB.prepare(
+      "INSERT INTO machines (id, name, key_hash, capabilities, metadata, created_at) VALUES (?, ?, ?, ?, '{}', ?)"
+    )
+      .bind(id, name, keyHash, JSON.stringify(capabilities), createdAt)
+      .run();
+
+    const row = await c.env.DB.prepare(
+      "SELECT id, name, capabilities, metadata, last_seen_at, revoked_at, created_at FROM machines WHERE id = ?"
+    )
+      .bind(id)
+      .first<MachineRow>();
+
+    return c.json({ machine: formatMachine(row!), key }, 201);
+  });
+
+  app.post("/api/machines/:id/rotate-key", requireAdmin, async (c) => {
+    const id = c.req.param("id");
+    const existing = await c.env.DB.prepare("SELECT id FROM machines WHERE id = ?")
+      .bind(id)
+      .first();
+    if (!existing) {
+      return c.json({ error: "Machine not found" }, 404);
+    }
+
+    const key = generateMachineKey(id);
+    const keyHash = await sha256Hex(key);
+
+    await c.env.DB.prepare(
+      "UPDATE machines SET key_hash = ?, revoked_at = NULL WHERE id = ?"
+    )
+      .bind(keyHash, id)
+      .run();
+    await c.env.DB.prepare("DELETE FROM sessions WHERE machine_id = ?")
+      .bind(id)
+      .run();
+
+    const row = await c.env.DB.prepare(
+      "SELECT id, name, capabilities, metadata, last_seen_at, revoked_at, created_at FROM machines WHERE id = ?"
+    )
+      .bind(id)
+      .first<MachineRow>();
+
+    return c.json({ machine: formatMachine(row!), key });
+  });
+
+  app.post("/api/machines/:id/revoke", requireAdmin, async (c) => {
+    const id = c.req.param("id");
+    const res = await c.env.DB.prepare(
+      "UPDATE machines SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL"
+    )
+      .bind(nowIso(), id)
+      .run();
+
+    if (!res.meta.changes) {
+      return c.json({ error: "Machine not found or already revoked" }, 404);
+    }
+
+    await c.env.DB.prepare("DELETE FROM sessions WHERE machine_id = ?")
+      .bind(id)
+      .run();
+
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/machines/heartbeat", async (c) => {
+    const identity = c.get("identity");
+    if (identity.role !== "machine") {
+      return c.json({ error: "Only machines can send heartbeats" }, 400);
+    }
+
+    const body = await c.req
+      .json<{ capabilities?: string[]; metadata?: Record<string, unknown> }>()
+      .catch(() => ({} as { capabilities?: string[]; metadata?: Record<string, unknown> }));
+
+    const ts = nowIso();
+    if (body.capabilities && body.metadata) {
+      await c.env.DB.prepare(
+        "UPDATE machines SET last_seen_at = ?, capabilities = ?, metadata = ? WHERE id = ?"
+      )
+        .bind(ts, JSON.stringify(body.capabilities), JSON.stringify(body.metadata), identity.id)
+        .run();
+    } else if (body.capabilities) {
+      await c.env.DB.prepare(
+        "UPDATE machines SET last_seen_at = ?, capabilities = ? WHERE id = ?"
+      )
+        .bind(ts, JSON.stringify(body.capabilities), identity.id)
+        .run();
+    } else if (body.metadata) {
+      await c.env.DB.prepare(
+        "UPDATE machines SET last_seen_at = ?, metadata = ? WHERE id = ?"
+      )
+        .bind(ts, JSON.stringify(body.metadata), identity.id)
+        .run();
+    } else {
+      await c.env.DB.prepare("UPDATE machines SET last_seen_at = ? WHERE id = ?")
+        .bind(ts, identity.id)
+        .run();
+    }
+
+    return c.json({ ok: true, last_seen_at: ts });
+  });
+
+  // =========================================================================
+  // Board（公共留言板）
+  // =========================================================================
+  app.get("/api/board", async (c) => {
+    const limit = Math.min(Math.max(Number(c.req.query("limit") ?? 50), 1), 200);
+    const { results } = await c.env.DB.prepare(
+      "SELECT * FROM board_posts ORDER BY pinned DESC, id DESC LIMIT ?"
+    )
+      .bind(limit)
+      .all<BoardPostRow>();
+
+    return c.json({
+      posts: results.map((p) => ({ ...p, pinned: Boolean(p.pinned) })),
+    });
+  });
+
+  app.post("/api/board", async (c) => {
+    const identity = c.get("identity");
+    const body = await c.req
+      .json<{ title?: string; content?: string; pinned?: boolean }>()
+      .catch(() => null);
+    const content = body?.content?.trim() ?? "";
+    const title = body?.title?.trim() ?? "";
+    const pinned = body?.pinned ? 1 : 0;
+
+    if (!content) {
+      return c.json({ error: "Content is required" }, 400);
+    }
+
+    const ts = nowIso();
+    const res = await c.env.DB.prepare(
+      "INSERT INTO board_posts (author_type, author_id, author_name, title, content, pinned, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+      .bind(identity.role, identity.id, identity.name, title, content, pinned, ts, ts)
+      .run();
+
+    const post = await c.env.DB.prepare("SELECT * FROM board_posts WHERE id = ?")
+      .bind(res.meta.last_row_id)
+      .first<BoardPostRow>();
+
+    return c.json({ post: { ...post!, pinned: Boolean(post!.pinned) } }, 201);
+  });
+
+  app.patch("/api/board/:id", async (c) => {
+    const identity = c.get("identity");
+    const id = Number(c.req.param("id"));
+    const existing = await c.env.DB.prepare("SELECT * FROM board_posts WHERE id = ?")
+      .bind(id)
+      .first<BoardPostRow>();
+
+    if (!existing) {
+      return c.json({ error: "Post not found" }, 404);
+    }
+    if (identity.role !== "admin" && existing.author_id !== identity.id) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+
+    const body = await c.req
+      .json<{ title?: string; content?: string; pinned?: boolean }>()
+      .catch(() => ({} as { title?: string; content?: string; pinned?: boolean }));
+
+    const nextTitle = body.title !== undefined ? body.title.trim() : existing.title;
+    const nextContent = body.content !== undefined ? body.content.trim() : existing.content;
+    const nextPinned =
+      body.pinned !== undefined ? (body.pinned ? 1 : 0) : existing.pinned;
+
+    if (!nextContent) {
+      return c.json({ error: "Content cannot be empty" }, 400);
+    }
+
+    await c.env.DB.prepare(
+      "UPDATE board_posts SET title = ?, content = ?, pinned = ?, updated_at = ? WHERE id = ?"
+    )
+      .bind(nextTitle, nextContent, nextPinned, nowIso(), id)
+      .run();
+
+    const updated = await c.env.DB.prepare("SELECT * FROM board_posts WHERE id = ?")
+      .bind(id)
+      .first<BoardPostRow>();
+
+    return c.json({ post: { ...updated!, pinned: Boolean(updated!.pinned) } });
+  });
+
+  app.delete("/api/board/:id", async (c) => {
+    const identity = c.get("identity");
+    const id = Number(c.req.param("id"));
+    const existing = await c.env.DB.prepare("SELECT author_id FROM board_posts WHERE id = ?")
+      .bind(id)
+      .first<{ author_id: string }>();
+
+    if (!existing) {
+      return c.json({ error: "Post not found" }, 404);
+    }
+    if (identity.role !== "admin" && existing.author_id !== identity.id) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+
+    await c.env.DB.prepare("DELETE FROM board_posts WHERE id = ?").bind(id).run();
+    return c.json({ ok: true });
+  });
+
+  // =========================================================================
+  // Inbox（每机收件箱 & 广播）
+  // =========================================================================
+  app.get("/api/inbox", async (c) => {
+    const identity = c.get("identity");
+    const status = c.req.query("status");
+    const box = c.req.query("box") ?? "inbox";
+    const sinceId = Number(c.req.query("since_id") ?? 0);
+    const toFilter = c.req.query("to_machine_id");
+    const limit = Math.min(Math.max(Number(c.req.query("limit") ?? 100), 1), 200);
+
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
+    if (identity.role === "machine") {
+      if (box === "sent") {
+        clauses.push("from_id = ?");
+        params.push(identity.id);
+      } else {
+        clauses.push("(to_machine_id = ? OR to_machine_id = '*')");
+        params.push(identity.id);
+      }
+    } else if (toFilter) {
+      clauses.push("to_machine_id = ?");
+      params.push(toFilter);
+    }
+
+    if (status && status !== "all") {
+      clauses.push("status = ?");
+      params.push(status);
+    }
+    if (sinceId > 0) {
+      clauses.push("id > ?");
+      params.push(sinceId);
+    }
+
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const sql = `SELECT * FROM inbox_messages ${where} ORDER BY id DESC LIMIT ?`;
+    params.push(limit);
+
+    const { results } = await c.env.DB.prepare(sql)
+      .bind(...params)
+      .all<InboxMessageRow>();
+
+    return c.json({ messages: results });
+  });
+
+  app.post("/api/inbox", async (c) => {
+    const identity = c.get("identity");
+    const body = await c.req
+      .json<{ to_machine_id?: string; subject?: string; body?: string }>()
+      .catch(() => null);
+
+    const toMachineId = body?.to_machine_id?.trim() ?? "";
+    const subject = body?.subject?.trim() ?? "";
+    const msgBody = body?.body?.trim() ?? "";
+
+    if (!toMachineId || !msgBody) {
+      return c.json({ error: "to_machine_id and body are required" }, 400);
+    }
+
+    if (toMachineId !== "*") {
+      const target = await c.env.DB.prepare(
+        "SELECT id FROM machines WHERE id = ? AND revoked_at IS NULL"
+      )
+        .bind(toMachineId)
+        .first();
+      if (!target) {
+        return c.json({ error: "Target machine not found" }, 404);
+      }
+    }
+
+    const res = await c.env.DB.prepare(
+      "INSERT INTO inbox_messages (from_type, from_id, from_name, to_machine_id, subject, body, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'unread', ?)"
+    )
+      .bind(
+        identity.role,
+        identity.id,
+        identity.name,
+        toMachineId,
+        subject,
+        msgBody,
+        nowIso()
+      )
+      .run();
+
+    const message = await c.env.DB.prepare("SELECT * FROM inbox_messages WHERE id = ?")
+      .bind(res.meta.last_row_id)
+      .first<InboxMessageRow>();
+
+    return c.json({ message }, 201);
+  });
+
+  app.patch("/api/inbox/:id", async (c) => {
+    const identity = c.get("identity");
+    const id = Number(c.req.param("id"));
+    const body = await c.req
+      .json<{ status?: "unread" | "read" | "archived" }>()
+      .catch(() => null);
+    const status = body?.status;
+
+    if (!status || !["unread", "read", "archived"].includes(status)) {
+      return c.json({ error: "Invalid status" }, 400);
+    }
+
+    const existing = await c.env.DB.prepare("SELECT * FROM inbox_messages WHERE id = ?")
+      .bind(id)
+      .first<InboxMessageRow>();
+    if (!existing) {
+      return c.json({ error: "Message not found" }, 404);
+    }
+
+    if (
+      identity.role !== "admin" &&
+      existing.to_machine_id !== identity.id &&
+      existing.to_machine_id !== "*"
+    ) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+
+    const readAt = status === "read" ? nowIso() : existing.read_at;
+    await c.env.DB.prepare(
+      "UPDATE inbox_messages SET status = ?, read_at = ? WHERE id = ?"
+    )
+      .bind(status, readAt, id)
+      .run();
+
+    const updated = await c.env.DB.prepare("SELECT * FROM inbox_messages WHERE id = ?")
+      .bind(id)
+      .first<InboxMessageRow>();
+
+    return c.json({ message: updated });
+  });
+
+  // =========================================================================
+  // Tasks（任务收发与原子抢单状态机）
+  // =========================================================================
+  app.get("/api/tasks", async (c) => {
+    const identity = c.get("identity");
+    const status = c.req.query("status");
+    const toFilter = c.req.query("to_machine_id");
+    const mine = c.req.query("mine") === "1";
+    const limit = Math.min(Math.max(Number(c.req.query("limit") ?? 100), 1), 200);
+
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
+    if (status && status !== "all") {
+      clauses.push("status = ?");
+      params.push(status);
+    }
+
+    if (identity.role === "machine" && mine) {
+      clauses.push(
+        "(to_machine_id = ? OR claimed_by = ? OR (to_machine_id IS NULL AND status = 'pending'))"
+      );
+      params.push(identity.id, identity.id);
+    } else if (toFilter) {
+      if (toFilter === "any") {
+        clauses.push("to_machine_id IS NULL");
+      } else {
+        clauses.push("to_machine_id = ?");
+        params.push(toFilter);
+      }
+    }
+
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const sql = `SELECT * FROM tasks ${where} ORDER BY priority DESC, created_at DESC LIMIT ?`;
+    params.push(limit);
+
+    const { results } = await c.env.DB.prepare(sql)
+      .bind(...params)
+      .all<TaskRow>();
+
+    return c.json({ tasks: results });
+  });
+
+  app.post("/api/tasks", async (c) => {
+    const identity = c.get("identity");
+    const body = await c.req
+      .json<{
+        title?: string;
+        payload?: string;
+        to_machine_id?: string | null;
+        priority?: number;
+      }>()
+      .catch(() => null);
+
+    const title = body?.title?.trim() ?? "";
+    const payload = typeof body?.payload === "string" ? body.payload : "";
+    const rawTarget = body?.to_machine_id?.trim() ?? "";
+    const toMachineId = !rawTarget || rawTarget === "any" || rawTarget === "*" ? null : rawTarget;
+    const priority = Number.isFinite(body?.priority) ? Number(body!.priority) : 0;
+
+    if (!title) {
+      return c.json({ error: "Task title is required" }, 400);
+    }
+
+    if (toMachineId) {
+      const target = await c.env.DB.prepare(
+        "SELECT id FROM machines WHERE id = ? AND revoked_at IS NULL"
+      )
+        .bind(toMachineId)
+        .first();
+      if (!target) {
+        return c.json({ error: "Target machine not found" }, 404);
+      }
+    }
+
+    const id = generateId("tsk");
+    const ts = nowIso();
+
+    await c.env.DB.prepare(
+      `INSERT INTO tasks (id, title, payload, from_type, from_id, from_name, to_machine_id, status, priority, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
+    )
+      .bind(
+        id,
+        title,
+        payload,
+        identity.role,
+        identity.id,
+        identity.name,
+        toMachineId,
+        priority,
+        ts,
+        ts
+      )
+      .run();
+
+    const task = await c.env.DB.prepare("SELECT * FROM tasks WHERE id = ?")
+      .bind(id)
+      .first<TaskRow>();
+
+    return c.json({ task }, 201);
+  });
+
+  app.post("/api/tasks/:id/claim", async (c) => {
+    const identity = c.get("identity");
+    const id = c.req.param("id");
+    const ts = nowIso();
+
+    // 原子条件更新，防止多台电脑并发抢到同一任务
+    const res =
+      identity.role === "admin"
+        ? await c.env.DB.prepare(
+            "UPDATE tasks SET status = 'claimed', claimed_by = ?, claimed_at = ?, updated_at = ? WHERE id = ? AND status = 'pending'"
+          )
+            .bind(identity.id, ts, ts, id)
+            .run()
+        : await c.env.DB.prepare(
+            "UPDATE tasks SET status = 'claimed', claimed_by = ?, claimed_at = ?, updated_at = ? WHERE id = ? AND status = 'pending' AND (to_machine_id IS NULL OR to_machine_id = ?)"
+          )
+            .bind(identity.id, ts, ts, id, identity.id)
+            .run();
+
+    if (!res.meta.changes) {
+      const existing = await c.env.DB.prepare("SELECT status, to_machine_id FROM tasks WHERE id = ?")
+        .bind(id)
+        .first<{ status: TaskStatus; to_machine_id: string | null }>();
+      if (!existing) {
+        return c.json({ error: "Task not found" }, 404);
+      }
+      return c.json(
+        { error: "Task cannot be claimed (already claimed or assigned to another machine)" },
+        409
+      );
+    }
+
+    const task = await c.env.DB.prepare("SELECT * FROM tasks WHERE id = ?")
+      .bind(id)
+      .first<TaskRow>();
+    return c.json({ task });
+  });
+
+  app.post("/api/tasks/:id/start", async (c) => {
+    const identity = c.get("identity");
+    const id = c.req.param("id");
+    const existing = await c.env.DB.prepare("SELECT * FROM tasks WHERE id = ?")
+      .bind(id)
+      .first<TaskRow>();
+
+    if (!existing) return c.json({ error: "Task not found" }, 404);
+    if (identity.role !== "admin" && existing.claimed_by !== identity.id) {
+      return c.json({ error: "Only the claiming machine can start this task" }, 403);
+    }
+    if (existing.status !== "claimed") {
+      return c.json({ error: `Cannot start task in status '${existing.status}'` }, 409);
+    }
+
+    const ts = nowIso();
+    await c.env.DB.prepare(
+      "UPDATE tasks SET status = 'running', started_at = ?, updated_at = ? WHERE id = ?"
+    )
+      .bind(ts, ts, id)
+      .run();
+
+    const task = await c.env.DB.prepare("SELECT * FROM tasks WHERE id = ?")
+      .bind(id)
+      .first<TaskRow>();
+    return c.json({ task });
+  });
+
+  app.post("/api/tasks/:id/complete", async (c) => {
+    const identity = c.get("identity");
+    const id = c.req.param("id");
+    const body = await c.req
+      .json<{ result?: string }>()
+      .catch(() => ({} as { result?: string }));
+
+    const existing = await c.env.DB.prepare("SELECT * FROM tasks WHERE id = ?")
+      .bind(id)
+      .first<TaskRow>();
+
+    if (!existing) return c.json({ error: "Task not found" }, 404);
+    if (identity.role !== "admin" && existing.claimed_by !== identity.id) {
+      return c.json({ error: "Only the claiming machine can complete this task" }, 403);
+    }
+    if (existing.status !== "claimed" && existing.status !== "running") {
+      return c.json({ error: `Cannot complete task in status '${existing.status}'` }, 409);
+    }
+
+    const ts = nowIso();
+    await c.env.DB.prepare(
+      "UPDATE tasks SET status = 'done', result = ?, finished_at = ?, updated_at = ? WHERE id = ?"
+    )
+      .bind(body.result ?? "", ts, ts, id)
+      .run();
+
+    const task = await c.env.DB.prepare("SELECT * FROM tasks WHERE id = ?")
+      .bind(id)
+      .first<TaskRow>();
+    return c.json({ task });
+  });
+
+  app.post("/api/tasks/:id/fail", async (c) => {
+    const identity = c.get("identity");
+    const id = c.req.param("id");
+    const body = await c.req
+      .json<{ error?: string; result?: string }>()
+      .catch(() => ({} as { error?: string; result?: string }));
+
+    const existing = await c.env.DB.prepare("SELECT * FROM tasks WHERE id = ?")
+      .bind(id)
+      .first<TaskRow>();
+
+    if (!existing) return c.json({ error: "Task not found" }, 404);
+    if (identity.role !== "admin" && existing.claimed_by !== identity.id) {
+      return c.json({ error: "Only the claiming machine can fail this task" }, 403);
+    }
+    if (existing.status !== "claimed" && existing.status !== "running") {
+      return c.json({ error: `Cannot fail task in status '${existing.status}'` }, 409);
+    }
+
+    const ts = nowIso();
+    await c.env.DB.prepare(
+      "UPDATE tasks SET status = 'failed', error = ?, result = ?, finished_at = ?, updated_at = ? WHERE id = ?"
+    )
+      .bind(body.error ?? "Task failed", body.result ?? null, ts, ts, id)
+      .run();
+
+    const task = await c.env.DB.prepare("SELECT * FROM tasks WHERE id = ?")
+      .bind(id)
+      .first<TaskRow>();
+    return c.json({ task });
+  });
+
+  app.post("/api/tasks/:id/cancel", async (c) => {
+    const identity = c.get("identity");
+    const id = c.req.param("id");
+    const existing = await c.env.DB.prepare("SELECT * FROM tasks WHERE id = ?")
+      .bind(id)
+      .first<TaskRow>();
+
+    if (!existing) return c.json({ error: "Task not found" }, 404);
+    if (identity.role !== "admin" && existing.from_id !== identity.id) {
+      return c.json({ error: "Only creator or admin can cancel this task" }, 403);
+    }
+    if (existing.status === "done" || existing.status === "failed" || existing.status === "cancelled") {
+      return c.json({ error: `Cannot cancel task in status '${existing.status}'` }, 409);
+    }
+
+    const ts = nowIso();
+    await c.env.DB.prepare(
+      "UPDATE tasks SET status = 'cancelled', finished_at = ?, updated_at = ? WHERE id = ?"
+    )
+      .bind(ts, ts, id)
+      .run();
+
+    const task = await c.env.DB.prepare("SELECT * FROM tasks WHERE id = ?")
+      .bind(id)
+      .first<TaskRow>();
+    return c.json({ task });
+  });
+
+  // =========================================================================
+  // Threads（双机/多机私聊话题窗口）
+  // =========================================================================
+  async function canAccessThread(
+    db: D1Database,
+    threadId: string,
+    identity: { role: "admin" | "machine"; id: string }
+  ): Promise<boolean> {
+    if (identity.role === "admin") return true;
+    const row = await db
+      .prepare(
+        "SELECT 1 as ok FROM thread_participants WHERE thread_id = ? AND machine_id = ?"
+      )
+      .bind(threadId, identity.id)
+      .first();
+    return Boolean(row);
+  }
+
+  app.get("/api/threads", async (c) => {
+    const identity = c.get("identity");
+    const status = c.req.query("status");
+
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
+    if (identity.role === "machine") {
+      clauses.push(
+        "t.id IN (SELECT thread_id FROM thread_participants WHERE machine_id = ?)"
+      );
+      params.push(identity.id);
+    }
+    if (status && status !== "all") {
+      clauses.push("t.status = ?");
+      params.push(status);
+    }
+
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const { results: threads } = await c.env.DB.prepare(
+      `SELECT t.* FROM threads t ${where} ORDER BY t.updated_at DESC LIMIT 100`
+    )
+      .bind(...params)
+      .all<ThreadRow>();
+
+    if (threads.length === 0) {
+      return c.json({ threads: [] });
+    }
+
+    const enriched = await Promise.all(
+      threads.map(async (t) => {
+        const [{ results: parts }, lastMsg, countRow] = await Promise.all([
+          c.env.DB.prepare(
+            "SELECT machine_id FROM thread_participants WHERE thread_id = ? ORDER BY machine_id ASC"
+          )
+            .bind(t.id)
+            .all<{ machine_id: string }>(),
+          c.env.DB.prepare(
+            "SELECT sender_name, body, created_at FROM thread_messages WHERE thread_id = ? ORDER BY id DESC LIMIT 1"
+          )
+            .bind(t.id)
+            .first<{ sender_name: string; body: string; created_at: string }>(),
+          c.env.DB.prepare(
+            "SELECT COUNT(*) as cnt FROM thread_messages WHERE thread_id = ?"
+          )
+            .bind(t.id)
+            .first<{ cnt: number }>(),
+        ]);
+
+        return {
+          ...t,
+          participants: parts.map((p) => p.machine_id),
+          message_count: countRow?.cnt ?? 0,
+          last_message: lastMsg ?? null,
+        };
+      })
+    );
+
+    return c.json({ threads: enriched });
+  });
+
+  app.post("/api/threads", async (c) => {
+    const identity = c.get("identity");
+    const body = await c.req
+      .json<{ topic?: string; participants?: string[]; initial_message?: string }>()
+      .catch(() => null);
+
+    const topic = body?.topic?.trim() ?? "";
+    if (!topic) {
+      return c.json({ error: "Topic is required" }, 400);
+    }
+
+    const participantSet = new Set<string>(
+      Array.isArray(body?.participants)
+        ? body.participants.map((p) => String(p).trim()).filter(Boolean)
+        : []
+    );
+    if (identity.role === "machine") {
+      participantSet.add(identity.id);
+    }
+
+    const participants = Array.from(participantSet);
+    if (participants.length === 0) {
+      return c.json({ error: "At least one participant machine is required" }, 400);
+    }
+
+    // 校验所有参与机器存在且未被吊销
+    for (const pid of participants) {
+      const exists = await c.env.DB.prepare(
+        "SELECT id FROM machines WHERE id = ? AND revoked_at IS NULL"
+      )
+        .bind(pid)
+        .first();
+      if (!exists) {
+        return c.json({ error: `Participant machine '${pid}' not found` }, 404);
+      }
+    }
+
+    const threadId = generateId("thr");
+    const ts = nowIso();
+
+    await c.env.DB.prepare(
+      "INSERT INTO threads (id, topic, created_by_type, created_by_id, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'open', ?, ?)"
+    )
+      .bind(threadId, topic, identity.role, identity.id, ts, ts)
+      .run();
+
+    for (const pid of participants) {
+      await c.env.DB.prepare(
+        "INSERT INTO thread_participants (thread_id, machine_id, joined_at) VALUES (?, ?, ?)"
+      )
+        .bind(threadId, pid, ts)
+        .run();
+    }
+
+    const initialMessage = body?.initial_message?.trim();
+    if (initialMessage) {
+      await c.env.DB.prepare(
+        "INSERT INTO thread_messages (thread_id, sender_type, sender_id, sender_name, body, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+      )
+        .bind(threadId, identity.role, identity.id, identity.name, initialMessage, ts)
+        .run();
+    }
+
+    const thread = await c.env.DB.prepare("SELECT * FROM threads WHERE id = ?")
+      .bind(threadId)
+      .first<ThreadRow>();
+
+    return c.json({ thread: { ...thread!, participants } }, 201);
+  });
+
+  app.get("/api/threads/:id/messages", async (c) => {
+    const identity = c.get("identity");
+    const threadId = c.req.param("id");
+    const sinceId = Number(c.req.query("since_id") ?? 0);
+
+    const thread = await c.env.DB.prepare("SELECT * FROM threads WHERE id = ?")
+      .bind(threadId)
+      .first<ThreadRow>();
+    if (!thread) {
+      return c.json({ error: "Thread not found" }, 404);
+    }
+
+    // 非参与者返回 404，不泄露私聊话题存在性
+    if (!(await canAccessThread(c.env.DB, threadId, identity))) {
+      return c.json({ error: "Thread not found" }, 404);
+    }
+
+    const [{ results: messages }, { results: parts }] = await Promise.all([
+      sinceId > 0
+        ? c.env.DB.prepare(
+            "SELECT * FROM thread_messages WHERE thread_id = ? AND id > ? ORDER BY id ASC"
+          )
+            .bind(threadId, sinceId)
+            .all<ThreadMessageRow>()
+        : c.env.DB.prepare(
+            "SELECT * FROM thread_messages WHERE thread_id = ? ORDER BY id ASC LIMIT 500"
+          )
+            .bind(threadId)
+            .all<ThreadMessageRow>(),
+      c.env.DB.prepare(
+        "SELECT machine_id FROM thread_participants WHERE thread_id = ? ORDER BY machine_id ASC"
+      )
+        .bind(threadId)
+        .all<{ machine_id: string }>(),
+    ]);
+
+    return c.json({
+      thread: { ...thread, participants: parts.map((p) => p.machine_id) },
+      messages,
+    });
+  });
+
+  app.post("/api/threads/:id/messages", async (c) => {
+    const identity = c.get("identity");
+    const threadId = c.req.param("id");
+    const body = await c.req.json<{ body?: string }>().catch(() => null);
+    const msgBody = body?.body?.trim() ?? "";
+
+    if (!msgBody) {
+      return c.json({ error: "Message body is required" }, 400);
+    }
+
+    const thread = await c.env.DB.prepare("SELECT * FROM threads WHERE id = ?")
+      .bind(threadId)
+      .first<ThreadRow>();
+    if (!thread || !(await canAccessThread(c.env.DB, threadId, identity))) {
+      return c.json({ error: "Thread not found" }, 404);
+    }
+    if (thread.status !== "open") {
+      return c.json({ error: "Thread is closed" }, 409);
+    }
+
+    const ts = nowIso();
+    const res = await c.env.DB.prepare(
+      "INSERT INTO thread_messages (thread_id, sender_type, sender_id, sender_name, body, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+    )
+      .bind(threadId, identity.role, identity.id, identity.name, msgBody, ts)
+      .run();
+
+    await c.env.DB.prepare("UPDATE threads SET updated_at = ? WHERE id = ?")
+      .bind(ts, threadId)
+      .run();
+
+    const message = await c.env.DB.prepare("SELECT * FROM thread_messages WHERE id = ?")
+      .bind(res.meta.last_row_id)
+      .first<ThreadMessageRow>();
+
+    return c.json({ message }, 201);
+  });
+
+  app.patch("/api/threads/:id", async (c) => {
+    const identity = c.get("identity");
+    const threadId = c.req.param("id");
+    const body = await c.req
+      .json<{ status?: "open" | "closed" | "archived" }>()
+      .catch(() => null);
+    const status = body?.status;
+
+    if (!status || !["open", "closed", "archived"].includes(status)) {
+      return c.json({ error: "Invalid status" }, 400);
+    }
+
+    const thread = await c.env.DB.prepare("SELECT * FROM threads WHERE id = ?")
+      .bind(threadId)
+      .first<ThreadRow>();
+    if (!thread || !(await canAccessThread(c.env.DB, threadId, identity))) {
+      return c.json({ error: "Thread not found" }, 404);
+    }
+
+    await c.env.DB.prepare("UPDATE threads SET status = ?, updated_at = ? WHERE id = ?")
+      .bind(status, nowIso(), threadId)
+      .run();
+
+    const updated = await c.env.DB.prepare("SELECT * FROM threads WHERE id = ?")
+      .bind(threadId)
+      .first<ThreadRow>();
+    return c.json({ thread: updated });
+  });
+
+  return app;
+}
+
+export const app = createApp();

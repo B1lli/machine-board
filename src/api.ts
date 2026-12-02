@@ -1,0 +1,228 @@
+export type AuthIdentity =
+  | { role: "admin"; id: "admin"; name: "Admin" }
+  | { role: "machine"; id: string; name: string };
+
+export interface Machine {
+  id: string;
+  name: string;
+  capabilities: string[];
+  metadata: Record<string, unknown>;
+  last_seen_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+  online: boolean;
+}
+
+export interface BoardPost {
+  id: number;
+  author_type: "admin" | "machine";
+  author_id: string;
+  author_name: string;
+  title: string;
+  content: string;
+  pinned: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InboxMessage {
+  id: number;
+  from_type: "admin" | "machine";
+  from_id: string;
+  from_name: string;
+  to_machine_id: string;
+  subject: string;
+  body: string;
+  status: "unread" | "read" | "archived";
+  created_at: string;
+  read_at: string | null;
+}
+
+export type TaskStatus =
+  | "pending"
+  | "claimed"
+  | "running"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+export interface TaskItem {
+  id: string;
+  title: string;
+  payload: string;
+  from_type: "admin" | "machine";
+  from_id: string;
+  from_name: string;
+  to_machine_id: string | null;
+  claimed_by: string | null;
+  status: TaskStatus;
+  priority: number;
+  result: string | null;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+  claimed_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface ThreadSummary {
+  id: string;
+  topic: string;
+  created_by_type: "admin" | "machine";
+  created_by_id: string;
+  status: "open" | "closed" | "archived";
+  created_at: string;
+  updated_at: string;
+  participants: string[];
+  message_count: number;
+  last_message: { sender_name: string; body: string; created_at: string } | null;
+}
+
+export interface ThreadMessage {
+  id: number;
+  thread_id: string;
+  sender_type: "admin" | "machine";
+  sender_id: string;
+  sender_name: string;
+  body: string;
+  created_at: string;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+    ...init,
+  });
+
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data?.error) message = data.error;
+    } catch {
+      // ignore empty body (e.g. silent 404)
+    }
+    const err = new Error(message) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+
+  return (await res.json()) as T;
+}
+
+export const api = {
+  login: (secret: string) =>
+    request<{ identity: AuthIdentity }>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ secret }),
+    }),
+  logout: () => request<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
+  me: () => request<{ identity: AuthIdentity }>("/api/auth/me"),
+
+  listMachines: (includeRevoked = false) =>
+    request<{ machines: Machine[] }>(
+      `/api/machines${includeRevoked ? "?include_revoked=1" : ""}`
+    ),
+  createMachine: (data: { id: string; name: string; capabilities: string[] }) =>
+    request<{ machine: Machine; key: string }>("/api/machines", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  rotateMachineKey: (id: string) =>
+    request<{ machine: Machine; key: string }>(`/api/machines/${id}/rotate-key`, {
+      method: "POST",
+    }),
+  revokeMachine: (id: string) =>
+    request<{ ok: boolean }>(`/api/machines/${id}/revoke`, { method: "POST" }),
+
+  listBoard: () => request<{ posts: BoardPost[] }>("/api/board"),
+  createBoardPost: (data: { title: string; content: string; pinned: boolean }) =>
+    request<{ post: BoardPost }>("/api/board", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  updateBoardPost: (
+    id: number,
+    data: { title?: string; content?: string; pinned?: boolean }
+  ) =>
+    request<{ post: BoardPost }>(`/api/board/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(data),
+    }),
+  deleteBoardPost: (id: number) =>
+    request<{ ok: boolean }>(`/api/board/${id}`, { method: "DELETE" }),
+
+  listInbox: (status = "all") =>
+    request<{ messages: InboxMessage[] }>(
+      `/api/inbox?status=${encodeURIComponent(status)}`
+    ),
+  sendInbox: (data: { to_machine_id: string; subject: string; body: string }) =>
+    request<{ message: InboxMessage }>("/api/inbox", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  updateInboxStatus: (id: number, status: "unread" | "read" | "archived") =>
+    request<{ message: InboxMessage }>(`/api/inbox/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status }),
+    }),
+
+  listTasks: (status = "all") =>
+    request<{ tasks: TaskItem[] }>(`/api/tasks?status=${encodeURIComponent(status)}`),
+  createTask: (data: {
+    title: string;
+    payload: string;
+    to_machine_id: string | null;
+    priority: number;
+  }) =>
+    request<{ task: TaskItem }>("/api/tasks", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  claimTask: (id: string) =>
+    request<{ task: TaskItem }>(`/api/tasks/${id}/claim`, { method: "POST" }),
+  startTask: (id: string) =>
+    request<{ task: TaskItem }>(`/api/tasks/${id}/start`, { method: "POST" }),
+  completeTask: (id: string, result: string) =>
+    request<{ task: TaskItem }>(`/api/tasks/${id}/complete`, {
+      method: "POST",
+      body: JSON.stringify({ result }),
+    }),
+  failTask: (id: string, error: string) =>
+    request<{ task: TaskItem }>(`/api/tasks/${id}/fail`, {
+      method: "POST",
+      body: JSON.stringify({ error }),
+    }),
+  cancelTask: (id: string) =>
+    request<{ task: TaskItem }>(`/api/tasks/${id}/cancel`, { method: "POST" }),
+
+  listThreads: () => request<{ threads: ThreadSummary[] }>("/api/threads"),
+  createThread: (data: {
+    topic: string;
+    participants: string[];
+    initial_message?: string;
+  }) =>
+    request<{ thread: ThreadSummary }>("/api/threads", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+  getThreadMessages: (id: string) =>
+    request<{ thread: ThreadSummary; messages: ThreadMessage[] }>(
+      `/api/threads/${id}/messages`
+    ),
+  sendThreadMessage: (id: string, body: string) =>
+    request<{ message: ThreadMessage }>(`/api/threads/${id}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ body }),
+    }),
+  updateThreadStatus: (id: string, status: "open" | "closed" | "archived") =>
+    request<{ thread: ThreadSummary }>(`/api/threads/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status }),
+    }),
+};

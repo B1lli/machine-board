@@ -1,0 +1,1408 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  Check,
+  Copy,
+  Inbox,
+  KeyRound,
+  ListTodo,
+  Lock,
+  LogOut,
+  MessageSquare,
+  Pin,
+  PinOff,
+  Plus,
+  RefreshCw,
+  Send,
+  Server,
+  ShieldAlert,
+  Trash2,
+} from "lucide-react";
+import {
+  api,
+  type AuthIdentity,
+  type BoardPost,
+  type InboxMessage,
+  type Machine,
+  type TaskItem,
+  type TaskStatus,
+  type ThreadMessage,
+  type ThreadSummary,
+} from "./api";
+
+type TabId = "board" | "inbox" | "tasks" | "threads" | "machines";
+
+function formatTime(iso: string | null): string {
+  if (!iso) return "-";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+const STATUS_STYLE: Record<TaskStatus, string> = {
+  pending: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+  claimed: "bg-sky-500/15 text-sky-300 border-sky-500/30",
+  running: "bg-indigo-500/15 text-indigo-300 border-indigo-500/30",
+  done: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+  failed: "bg-rose-500/15 text-rose-300 border-rose-500/30",
+  cancelled: "bg-zinc-500/15 text-zinc-400 border-zinc-600/40",
+};
+
+export function App() {
+  const [identity, setIdentity] = useState<AuthIdentity | null>(null);
+  const [checkingAuth, setCheckingAuth] = useState(true);
+  const [secretInput, setSecretInput] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [loggingIn, setLoggingIn] = useState(false);
+
+  const [tab, setTab] = useState<TabId>("board");
+  const [machines, setMachines] = useState<Machine[]>([]);
+  const [posts, setPosts] = useState<BoardPost[]>([]);
+  const [inbox, setInbox] = useState<InboxMessage[]>([]);
+  const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [threads, setThreads] = useState<ThreadSummary[]>([]);
+  const [loadingData, setLoadingData] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    setLoadingData(true);
+    try {
+      const [mRes, bRes, iRes, tRes, thRes] = await Promise.all([
+        api.listMachines(true),
+        api.listBoard(),
+        api.listInbox("all"),
+        api.listTasks("all"),
+        api.listThreads(),
+      ]);
+      setMachines(mRes.machines);
+      setPosts(bRes.posts);
+      setInbox(iRes.messages);
+      setTasks(tRes.tasks);
+      setThreads(thRes.threads);
+    } catch (err) {
+      const e = err as Error & { status?: number };
+      if (e.status === 404 || e.status === 401) {
+        setIdentity(null);
+      } else {
+        notify(`加载失败: ${e.message}`);
+      }
+    } finally {
+      setLoadingData(false);
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    api
+      .me()
+      .then((res) => setIdentity(res.identity))
+      .catch(() => setIdentity(null))
+      .finally(() => setCheckingAuth(false));
+  }, []);
+
+  useEffect(() => {
+    if (identity) {
+      refreshAll();
+    }
+  }, [identity, refreshAll]);
+
+  async function handleLogin(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError("");
+    setLoggingIn(true);
+    try {
+      const res = await api.login(secretInput);
+      setIdentity(res.identity);
+      setSecretInput("");
+    } catch {
+      setAuthError("密钥无效，请检查后重试");
+    } finally {
+      setLoggingIn(false);
+    }
+  }
+
+  async function handleLogout() {
+    await api.logout().catch(() => {});
+    setIdentity(null);
+  }
+
+  if (checkingAuth) {
+    return (
+      <div className="min-h-screen flex items-center justify-center text-zinc-400 text-sm">
+        正在验证会话...
+      </div>
+    );
+  }
+
+  if (!identity) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4 bg-zinc-950">
+        <form
+          onSubmit={handleLogin}
+          className="w-full max-w-sm rounded-2xl border border-zinc-800 bg-zinc-900/70 p-6 shadow-xl space-y-4"
+        >
+          <div className="flex items-center gap-2.5 text-zinc-100">
+            <div className="p-2 rounded-lg bg-zinc-800 border border-zinc-700">
+              <Lock className="w-4 h-4 text-emerald-400" />
+            </div>
+            <div>
+              <h1 className="text-base font-semibold">Machine Board</h1>
+              <p className="text-xs text-zinc-400">输入管理员密钥或单机密钥进入</p>
+            </div>
+          </div>
+
+          <input
+            type="password"
+            value={secretInput}
+            onChange={(e) => setSecretInput(e.target.value)}
+            placeholder="ADMIN_SECRET 或 mb_xxx_..."
+            autoFocus
+            className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500 focus:outline-none"
+          />
+
+          {authError && <p className="text-xs text-rose-400">{authError}</p>}
+
+          <button
+            type="submit"
+            disabled={loggingIn || !secretInput.trim()}
+            className="w-full rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2 text-sm font-medium text-white transition"
+          >
+            {loggingIn ? "验证中..." : "解锁进入"}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
+  const unreadCount = inbox.filter((m) => m.status === "unread").length;
+  const activeTaskCount = tasks.filter(
+    (t) => t.status === "pending" || t.status === "claimed" || t.status === "running"
+  ).length;
+  const activeMachines = machines.filter((m) => !m.revoked_at);
+
+  return (
+    <div className="min-h-screen flex flex-col bg-zinc-950 text-zinc-100">
+      {/* Header */}
+      <header className="sticky top-0 z-20 border-b border-zinc-800 bg-zinc-950/90 backdrop-blur">
+        <div className="max-w-6xl mx-auto px-4 h-14 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="font-semibold tracking-tight text-zinc-100">
+              Machine Board
+            </span>
+            <span className="text-xs px-2 py-0.5 rounded-full border border-zinc-700 bg-zinc-900 text-zinc-300 font-mono truncate">
+              {identity.role === "admin" ? "admin" : `${identity.name} (${identity.id})`}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              onClick={refreshAll}
+              disabled={loadingData}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 px-2.5 py-1.5 text-xs text-zinc-300"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingData ? "animate-spin" : ""}`} />
+              刷新
+            </button>
+            <button
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 px-2.5 py-1.5 text-xs text-zinc-400 hover:text-zinc-200"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              退出
+            </button>
+          </div>
+        </div>
+
+        {/* Navigation Tabs */}
+        <div className="max-w-6xl mx-auto px-4 flex gap-1 overflow-x-auto pb-2">
+          {(
+            [
+              { id: "board", label: "留言板", icon: Pin, badge: posts.length },
+              { id: "inbox", label: "收件箱", icon: Inbox, badge: unreadCount },
+              { id: "tasks", label: "任务中心", icon: ListTodo, badge: activeTaskCount },
+              { id: "threads", label: "私聊话题", icon: MessageSquare, badge: threads.length },
+              { id: "machines", label: "机器与密钥", icon: Server, badge: activeMachines.length },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setTab(item.id)}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap transition ${
+                  active
+                    ? "bg-zinc-100 text-zinc-950"
+                    : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900"
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                {item.label}
+                {item.badge > 0 && (
+                  <span
+                    className={`ml-0.5 px-1.5 py-0.2 rounded-full text-[10px] ${
+                      active ? "bg-zinc-900 text-zinc-100" : "bg-zinc-800 text-zinc-300"
+                    }`}
+                  >
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="flex-1 max-w-6xl w-full mx-auto px-4 py-5">
+        {tab === "board" && (
+          <BoardPanel
+            posts={posts}
+            identity={identity}
+            onChanged={refreshAll}
+            notify={notify}
+          />
+        )}
+        {tab === "inbox" && (
+          <InboxPanel
+            messages={inbox}
+            machines={activeMachines}
+            onChanged={refreshAll}
+            notify={notify}
+          />
+        )}
+        {tab === "tasks" && (
+          <TasksPanel
+            tasks={tasks}
+            machines={activeMachines}
+            identity={identity}
+            onChanged={refreshAll}
+            notify={notify}
+          />
+        )}
+        {tab === "threads" && (
+          <ThreadsPanel
+            threads={threads}
+            machines={activeMachines}
+            identity={identity}
+            onChanged={refreshAll}
+            notify={notify}
+          />
+        )}
+        {tab === "machines" && (
+          <MachinesPanel
+            machines={machines}
+            identity={identity}
+            onChanged={refreshAll}
+            notify={notify}
+          />
+        )}
+      </main>
+
+      {toast && (
+        <div className="fixed bottom-4 right-4 z-50 rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-xs text-zinc-100 shadow-lg">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 1. Board Panel
+ * ========================================================================== */
+function BoardPanel({
+  posts,
+  identity,
+  onChanged,
+  notify,
+}: {
+  posts: BoardPost[];
+  identity: AuthIdentity;
+  onChanged: () => void;
+  notify: (m: string) => void;
+}) {
+  const [title, setTitle] = useState("");
+  const [content, setContent] = useState("");
+  const [pinned, setPinned] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!content.trim()) return;
+    setSubmitting(true);
+    try {
+      await api.createBoardPost({ title, content, pinned });
+      setTitle("");
+      setContent("");
+      setPinned(false);
+      notify("已发布到留言板");
+      onChanged();
+    } catch (err) {
+      notify((err as Error).message);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className="space-y-5">
+      <form
+        onSubmit={submit}
+        className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3"
+      >
+        <input
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          placeholder="标题（可选）"
+          className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
+        />
+        <textarea
+          rows={3}
+          value={content}
+          onChange={(e) => setContent(e.target.value)}
+          placeholder="写一条全机可见的留言、备忘或交接说明..."
+          className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
+        />
+        <div className="flex items-center justify-between">
+          <label className="inline-flex items-center gap-2 text-xs text-zinc-400 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={pinned}
+              onChange={(e) => setPinned(e.target.checked)}
+              className="rounded border-zinc-700 bg-zinc-900"
+            />
+            置顶留言
+          </label>
+          <button
+            type="submit"
+            disabled={submitting || !content.trim()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-3.5 py-1.5 text-xs font-medium text-white"
+          >
+            <Send className="w-3.5 h-3.5" />
+            发布
+          </button>
+        </div>
+      </form>
+
+      <div className="space-y-3">
+        {posts.length === 0 && (
+          <p className="text-center text-sm text-zinc-500 py-10">暂无留言</p>
+        )}
+        {posts.map((p) => {
+          const canEdit = identity.role === "admin" || identity.id === p.author_id;
+          return (
+            <article
+              key={p.id}
+              className={`rounded-xl border p-4 space-y-2 ${
+                p.pinned
+                  ? "border-amber-500/40 bg-amber-500/5"
+                  : "border-zinc-800 bg-zinc-900/40"
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    {p.pinned && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-medium">
+                        置顶
+                      </span>
+                    )}
+                    {p.title && <h3 className="font-medium text-sm">{p.title}</h3>}
+                  </div>
+                  <p className="text-xs text-zinc-400 font-mono">
+                    {p.author_name} ({p.author_id}) · {formatTime(p.created_at)}
+                  </p>
+                </div>
+                {canEdit && (
+                  <div className="flex items-center gap-1">
+                    <button
+                      onClick={() =>
+                        api
+                          .updateBoardPost(p.id, { pinned: !p.pinned })
+                          .then(onChanged)
+                          .catch((e) => notify(e.message))
+                      }
+                      title={p.pinned ? "取消置顶" : "置顶"}
+                      className="p-1.5 rounded-lg hover:bg-zinc-800 text-zinc-400 hover:text-zinc-100"
+                    >
+                      {p.pinned ? (
+                        <PinOff className="w-3.5 h-3.5" />
+                      ) : (
+                        <Pin className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    <button
+                      onClick={() =>
+                        api
+                          .deleteBoardPost(p.id)
+                          .then(onChanged)
+                          .catch((e) => notify(e.message))
+                      }
+                      title="删除"
+                      className="p-1.5 rounded-lg hover:bg-zinc-800 text-zinc-400 hover:text-rose-400"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+              <p className="text-sm text-zinc-200 whitespace-pre-wrap break-words">
+                {p.content}
+              </p>
+            </article>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 2. Inbox Panel
+ * ========================================================================== */
+function InboxPanel({
+  messages,
+  machines,
+  onChanged,
+  notify,
+}: {
+  messages: InboxMessage[];
+  machines: Machine[];
+  onChanged: () => void;
+  notify: (m: string) => void;
+}) {
+  const [toMachine, setToMachine] = useState("*");
+  const [subject, setSubject] = useState("");
+  const [body, setBody] = useState("");
+  const [filter, setFilter] = useState<"all" | "unread" | "read" | "archived">("all");
+  const [sending, setSending] = useState(false);
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!body.trim()) return;
+    setSending(true);
+    try {
+      await api.sendInbox({ to_machine_id: toMachine, subject, body });
+      setSubject("");
+      setBody("");
+      notify("消息已投递到收件箱");
+      onChanged();
+    } catch (err) {
+      notify((err as Error).message);
+    } finally {
+      setSending(false);
+    }
+  }
+
+  const filtered =
+    filter === "all" ? messages : messages.filter((m) => m.status === filter);
+
+  return (
+    <div className="space-y-5">
+      <form
+        onSubmit={submit}
+        className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3"
+      >
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <select
+            value={toMachine}
+            onChange={(e) => setToMachine(e.target.value)}
+            className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
+          >
+            <option value="*">广播给所有机器 (*)</option>
+            {machines.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name} ({m.id})
+              </option>
+            ))}
+          </select>
+          <input
+            value={subject}
+            onChange={(e) => setSubject(e.target.value)}
+            placeholder="主题（可选）"
+            className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
+          />
+        </div>
+        <textarea
+          rows={2}
+          value={body}
+          onChange={(e) => setBody(e.target.value)}
+          placeholder="发送给指定电脑的收件箱消息..."
+          className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
+        />
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            disabled={sending || !body.trim()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-3.5 py-1.5 text-xs font-medium text-white"
+          >
+            <Send className="w-3.5 h-3.5" />
+            发送消息
+          </button>
+        </div>
+      </form>
+
+      <div className="flex gap-1.5">
+        {(["all", "unread", "read", "archived"] as const).map((s) => (
+          <button
+            key={s}
+            onClick={() => setFilter(s)}
+            className={`px-2.5 py-1 rounded-lg text-xs border ${
+              filter === s
+                ? "border-zinc-500 bg-zinc-800 text-zinc-100"
+                : "border-zinc-800 text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            {s === "all"
+              ? "全部"
+              : s === "unread"
+              ? "未读"
+              : s === "read"
+              ? "已读"
+              : "已归档"}
+          </button>
+        ))}
+      </div>
+
+      <div className="space-y-2.5">
+        {filtered.length === 0 && (
+          <p className="text-center text-sm text-zinc-500 py-10">收件箱为空</p>
+        )}
+        {filtered.map((m) => (
+          <div
+            key={m.id}
+            className={`rounded-xl border p-4 space-y-2 ${
+              m.status === "unread"
+                ? "border-emerald-500/40 bg-emerald-500/5"
+                : "border-zinc-800 bg-zinc-900/40"
+            }`}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-mono text-xs text-zinc-300">
+                    {m.from_id} → {m.to_machine_id === "*" ? "全部(*)" : m.to_machine_id}
+                  </span>
+                  {m.subject && (
+                    <span className="text-sm font-medium text-zinc-100">{m.subject}</span>
+                  )}
+                </div>
+                <p className="text-xs text-zinc-500">{formatTime(m.created_at)}</p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {m.status !== "read" && (
+                  <button
+                    onClick={() =>
+                      api.updateInboxStatus(m.id, "read").then(onChanged)
+                    }
+                    className="px-2 py-1 rounded border border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-300"
+                  >
+                    标为已读
+                  </button>
+                )}
+                {m.status !== "archived" && (
+                  <button
+                    onClick={() =>
+                      api.updateInboxStatus(m.id, "archived").then(onChanged)
+                    }
+                    className="px-2 py-1 rounded border border-zinc-800 hover:bg-zinc-800 text-xs text-zinc-400"
+                  >
+                    归档
+                  </button>
+                )}
+              </div>
+            </div>
+            <p className="text-sm text-zinc-200 whitespace-pre-wrap break-words">
+              {m.body}
+            </p>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 3. Tasks Panel
+ * ========================================================================== */
+function TasksPanel({
+  tasks,
+  machines,
+  identity,
+  onChanged,
+  notify,
+}: {
+  tasks: TaskItem[];
+  machines: Machine[];
+  identity: AuthIdentity;
+  onChanged: () => void;
+  notify: (m: string) => void;
+}) {
+  const [title, setTitle] = useState("");
+  const [payload, setPayload] = useState("");
+  const [target, setTarget] = useState("any");
+  const [priority, setPriority] = useState(0);
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [resultDraft, setResultDraft] = useState<Record<string, string>>({});
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!title.trim()) return;
+    try {
+      await api.createTask({
+        title,
+        payload,
+        to_machine_id: target === "any" ? null : target,
+        priority,
+      });
+      setTitle("");
+      setPayload("");
+      setPriority(0);
+      notify("任务已派发");
+      onChanged();
+    } catch (err) {
+      notify((err as Error).message);
+    }
+  }
+
+  const filtered =
+    statusFilter === "all" ? tasks : tasks.filter((t) => t.status === statusFilter);
+
+  return (
+    <div className="space-y-5">
+      <form
+        onSubmit={submit}
+        className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3"
+      >
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+          <input
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="任务标题，例如：拉取主干并跑 E2E"
+            className="sm:col-span-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
+          />
+          <select
+            value={target}
+            onChange={(e) => setTarget(e.target.value)}
+            className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
+          >
+            <option value="any">任意机器抢单 (any)</option>
+            {machines.map((m) => (
+              <option key={m.id} value={m.id}>
+                指定: {m.name} ({m.id})
+              </option>
+            ))}
+          </select>
+          <select
+            value={priority}
+            onChange={(e) => setPriority(Number(e.target.value))}
+            className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
+          >
+            <option value={0}>优先级: 普通 (0)</option>
+            <option value={1}>优先级: 高 (1)</option>
+            <option value={2}>优先级: 紧急 (2)</option>
+          </select>
+        </div>
+        <textarea
+          rows={2}
+          value={payload}
+          onChange={(e) => setPayload(e.target.value)}
+          placeholder="任务详细说明 / JSON 参数 / 执行命令（可选）"
+          className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm font-mono focus:border-emerald-500 focus:outline-none"
+        />
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            disabled={!title.trim()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-3.5 py-1.5 text-xs font-medium text-white"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            派发任务
+          </button>
+        </div>
+      </form>
+
+      <div className="flex gap-1.5 flex-wrap">
+        {["all", "pending", "claimed", "running", "done", "failed", "cancelled"].map(
+          (s) => (
+            <button
+              key={s}
+              onClick={() => setStatusFilter(s)}
+              className={`px-2.5 py-1 rounded-lg text-xs border ${
+                statusFilter === s
+                  ? "border-zinc-500 bg-zinc-800 text-zinc-100"
+                  : "border-zinc-800 text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              {s}
+            </button>
+          )
+        )}
+      </div>
+
+      <div className="space-y-3">
+        {filtered.length === 0 && (
+          <p className="text-center text-sm text-zinc-500 py-10">暂无任务</p>
+        )}
+        {filtered.map((t) => {
+          const canOperate =
+            identity.role === "admin" || t.claimed_by === identity.id;
+          const canClaim =
+            t.status === "pending" &&
+            (identity.role === "admin" ||
+              !t.to_machine_id ||
+              t.to_machine_id === identity.id);
+          const canCancel =
+            (t.status === "pending" ||
+              t.status === "claimed" ||
+              t.status === "running") &&
+            (identity.role === "admin" || t.from_id === identity.id);
+
+          return (
+            <div
+              key={t.id}
+              className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 space-y-2.5"
+            >
+              <div className="flex items-start justify-between gap-2 flex-wrap">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span
+                      className={`text-[11px] px-2 py-0.5 rounded-full border font-mono ${STATUS_STYLE[t.status]}`}
+                    >
+                      {t.status}
+                    </span>
+                    <span className="font-medium text-sm">{t.title}</span>
+                    {t.priority > 0 && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300">
+                        P{t.priority}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-zinc-400 font-mono">
+                    {t.id} · 派发者: {t.from_id} → 目标:{" "}
+                    {t.to_machine_id ?? "any"}
+                    {t.claimed_by ? ` · 认领者: ${t.claimed_by}` : ""} ·{" "}
+                    {formatTime(t.created_at)}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {canClaim && (
+                    <button
+                      onClick={() =>
+                        api
+                          .claimTask(t.id)
+                          .then(() => {
+                            notify("已认领任务");
+                            onChanged();
+                          })
+                          .catch((e) => notify(e.message))
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs text-white"
+                    >
+                      认领
+                    </button>
+                  )}
+                  {t.status === "claimed" && canOperate && (
+                    <button
+                      onClick={() =>
+                        api
+                          .startTask(t.id)
+                          .then(onChanged)
+                          .catch((e) => notify(e.message))
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs text-white"
+                    >
+                      开始执行
+                    </button>
+                  )}
+                  {canCancel && (
+                    <button
+                      onClick={() =>
+                        api
+                          .cancelTask(t.id)
+                          .then(onChanged)
+                          .catch((e) => notify(e.message))
+                      }
+                      className="px-2.5 py-1 rounded-lg border border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-400"
+                    >
+                      取消
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {t.payload && (
+                <pre className="rounded-lg bg-zinc-950 border border-zinc-800/80 p-2.5 text-xs text-zinc-300 overflow-x-auto whitespace-pre-wrap">
+                  {t.payload}
+                </pre>
+              )}
+
+              {(t.status === "claimed" || t.status === "running") && canOperate && (
+                <div className="flex gap-2 pt-1">
+                  <input
+                    value={resultDraft[t.id] ?? ""}
+                    onChange={(e) =>
+                      setResultDraft((prev) => ({ ...prev, [t.id]: e.target.value }))
+                    }
+                    placeholder="填写执行结果或失败原因..."
+                    className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs focus:border-emerald-500 focus:outline-none"
+                  />
+                  <button
+                    onClick={() =>
+                      api
+                        .completeTask(t.id, resultDraft[t.id] ?? "")
+                        .then(() => {
+                          notify("任务已完成");
+                          onChanged();
+                        })
+                        .catch((e) => notify(e.message))
+                    }
+                    className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs text-white"
+                  >
+                    标记完成
+                  </button>
+                  <button
+                    onClick={() =>
+                      api
+                        .failTask(t.id, resultDraft[t.id] || "执行失败")
+                        .then(() => {
+                          notify("任务已标记失败");
+                          onChanged();
+                        })
+                        .catch((e) => notify(e.message))
+                    }
+                    className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs text-white"
+                  >
+                    标记失败
+                  </button>
+                </div>
+              )}
+
+              {t.result && (
+                <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-200 whitespace-pre-wrap">
+                  结果: {t.result}
+                </div>
+              )}
+              {t.error && (
+                <div className="rounded-lg border border-rose-500/20 bg-rose-500/5 px-3 py-2 text-xs text-rose-200 whitespace-pre-wrap">
+                  错误: {t.error}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 4. Threads Panel（双机/多机私聊话题窗口）
+ * ========================================================================== */
+function ThreadsPanel({
+  threads,
+  machines,
+  identity,
+  onChanged,
+  notify,
+}: {
+  threads: ThreadSummary[];
+  machines: Machine[];
+  identity: AuthIdentity;
+  onChanged: () => void;
+  notify: (m: string) => void;
+}) {
+  const [selectedId, setSelectedId] = useState<string | null>(threads[0]?.id ?? null);
+  const [activeThread, setActiveThread] = useState<ThreadSummary | null>(null);
+  const [messages, setMessages] = useState<ThreadMessage[]>([]);
+  const [msgInput, setMsgInput] = useState("");
+  const [showNew, setShowNew] = useState(false);
+  const [topic, setTopic] = useState("");
+  const [selectedMachines, setSelectedMachines] = useState<string[]>([]);
+  const [firstMsg, setFirstMsg] = useState("");
+
+  const loadMessages = useCallback(async (id: string) => {
+    try {
+      const res = await api.getThreadMessages(id);
+      setActiveThread(res.thread);
+      setMessages(res.messages);
+    } catch {
+      setActiveThread(null);
+      setMessages([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (selectedId) {
+      loadMessages(selectedId);
+    }
+  }, [selectedId, loadMessages]);
+
+  async function createThread(e: React.FormEvent) {
+    e.preventDefault();
+    if (!topic.trim() || selectedMachines.length === 0) return;
+    try {
+      const res = await api.createThread({
+        topic,
+        participants: selectedMachines,
+        initial_message: firstMsg || undefined,
+      });
+      setTopic("");
+      setSelectedMachines([]);
+      setFirstMsg("");
+      setShowNew(false);
+      onChanged();
+      setSelectedId(res.thread.id);
+      notify("已开启私聊话题");
+    } catch (err) {
+      notify((err as Error).message);
+    }
+  }
+
+  async function sendMsg(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedId || !msgInput.trim()) return;
+    try {
+      await api.sendThreadMessage(selectedId, msgInput);
+      setMsgInput("");
+      await loadMessages(selectedId);
+      onChanged();
+    } catch (err) {
+      notify((err as Error).message);
+    }
+  }
+
+  function toggleParticipant(id: string) {
+    setSelectedMachines((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  }
+
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-3 gap-4 min-h-[520px]">
+      {/* Left: Thread list */}
+      <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-3 flex flex-col gap-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-xs font-semibold text-zinc-300 uppercase tracking-wider">
+            私聊话题
+          </h2>
+          <button
+            onClick={() => setShowNew((v) => !v)}
+            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 text-xs text-white"
+          >
+            <Plus className="w-3 h-3" />
+            新建话题
+          </button>
+        </div>
+
+        {showNew && (
+          <form
+            onSubmit={createThread}
+            className="rounded-lg border border-zinc-700 bg-zinc-950 p-3 space-y-2.5"
+          >
+            <input
+              value={topic}
+              onChange={(e) => setTopic(e.target.value)}
+              placeholder="话题名称，例如：排查编译报错"
+              className="w-full rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs focus:border-emerald-500 focus:outline-none"
+            />
+            <div className="space-y-1">
+              <p className="text-[11px] text-zinc-400">选择参与机器：</p>
+              <div className="flex flex-wrap gap-1.5">
+                {machines.map((m) => {
+                  const checked = selectedMachines.includes(m.id);
+                  return (
+                    <button
+                      type="button"
+                      key={m.id}
+                      onClick={() => toggleParticipant(m.id)}
+                      className={`px-2 py-0.5 rounded text-xs font-mono border ${
+                        checked
+                          ? "border-emerald-500 bg-emerald-500/20 text-emerald-200"
+                          : "border-zinc-700 text-zinc-400"
+                      }`}
+                    >
+                      {m.id}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <input
+              value={firstMsg}
+              onChange={(e) => setFirstMsg(e.target.value)}
+              placeholder="首条消息（可选）"
+              className="w-full rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs focus:border-emerald-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!topic.trim() || selectedMachines.length === 0}
+              className="w-full rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 py-1.5 text-xs font-medium text-white"
+            >
+              创建话题
+            </button>
+          </form>
+        )}
+
+        <div className="space-y-1.5 overflow-y-auto flex-1">
+          {threads.length === 0 && (
+            <p className="text-xs text-zinc-500 text-center py-8">暂无私聊话题</p>
+          )}
+          {threads.map((t) => (
+            <button
+              key={t.id}
+              onClick={() => setSelectedId(t.id)}
+              className={`w-full text-left rounded-lg border p-2.5 space-y-1 transition ${
+                selectedId === t.id
+                  ? "border-emerald-500/60 bg-emerald-500/10"
+                  : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-zinc-100 truncate">
+                  {t.topic}
+                </span>
+                <span className="text-[10px] text-zinc-500 font-mono">
+                  {t.status}
+                </span>
+              </div>
+              <p className="text-[11px] text-zinc-400 font-mono truncate">
+                {t.participants.join(" ↔ ")}
+              </p>
+              {t.last_message && (
+                <p className="text-[11px] text-zinc-500 truncate">
+                  {t.last_message.sender_name}: {t.last_message.body}
+                </p>
+              )}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Right: Chat stream */}
+      <div className="md:col-span-2 rounded-xl border border-zinc-800 bg-zinc-900/40 flex flex-col">
+        {!activeThread ? (
+          <div className="flex-1 flex items-center justify-center text-sm text-zinc-500">
+            在左侧选择一个话题开始对话
+          </div>
+        ) : (
+          <>
+            <div className="p-3.5 border-b border-zinc-800 flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-medium">{activeThread.topic}</h3>
+                <p className="text-xs text-zinc-400 font-mono">
+                  参与者: {activeThread.participants.join(", ")} · {activeThread.id}
+                </p>
+              </div>
+              <button
+                onClick={() =>
+                  api
+                    .updateThreadStatus(
+                      activeThread.id,
+                      activeThread.status === "open" ? "closed" : "open"
+                    )
+                    .then(() => {
+                      loadMessages(activeThread.id);
+                      onChanged();
+                    })
+                }
+                className="px-2.5 py-1 rounded-lg border border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-300"
+              >
+                {activeThread.status === "open" ? "关闭话题" : "重新打开"}
+              </button>
+            </div>
+
+            <div className="flex-1 p-4 space-y-3 overflow-y-auto max-h-[420px]">
+              {messages.length === 0 && (
+                <p className="text-xs text-zinc-500 text-center py-8">
+                  还没有消息，发第一条吧
+                </p>
+              )}
+              {messages.map((m) => {
+                const mine = m.sender_id === identity.id;
+                return (
+                  <div
+                    key={m.id}
+                    className={`flex flex-col ${mine ? "items-end" : "items-start"}`}
+                  >
+                    <span className="text-[10px] text-zinc-500 font-mono mb-1">
+                      {m.sender_name} ({m.sender_id}) · {formatTime(m.created_at)}
+                    </span>
+                    <div
+                      className={`max-w-[85%] rounded-xl px-3 py-2 text-sm whitespace-pre-wrap break-words ${
+                        mine
+                          ? "bg-emerald-600 text-white"
+                          : "bg-zinc-800 text-zinc-100"
+                      }`}
+                    >
+                      {m.body}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <form
+              onSubmit={sendMsg}
+              className="p-3 border-t border-zinc-800 flex gap-2"
+            >
+              <input
+                value={msgInput}
+                onChange={(e) => setMsgInput(e.target.value)}
+                disabled={activeThread.status !== "open"}
+                placeholder={
+                  activeThread.status === "open"
+                    ? "输入私聊消息..."
+                    : "该话题已关闭"
+                }
+                className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none disabled:opacity-50"
+              />
+              <button
+                type="submit"
+                disabled={activeThread.status !== "open" || !msgInput.trim()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-3.5 py-2 text-xs font-medium text-white"
+              >
+                <Send className="w-3.5 h-3.5" />
+                发送
+              </button>
+            </form>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 5. Machines & Keys Panel
+ * ========================================================================== */
+function MachinesPanel({
+  machines,
+  identity,
+  onChanged,
+  notify,
+}: {
+  machines: Machine[];
+  identity: AuthIdentity;
+  onChanged: () => void;
+  notify: (m: string) => void;
+}) {
+  const [id, setId] = useState("");
+  const [name, setName] = useState("");
+  const [caps, setCaps] = useState("");
+  const [issuedKey, setIssuedKey] = useState<{ machineId: string; key: string } | null>(
+    null
+  );
+  const [copied, setCopied] = useState(false);
+
+  async function register(e: React.FormEvent) {
+    e.preventDefault();
+    if (!id.trim()) return;
+    try {
+      const res = await api.createMachine({
+        id: id.trim().toLowerCase(),
+        name: name.trim() || id.trim(),
+        capabilities: caps
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      });
+      setIssuedKey({ machineId: res.machine.id, key: res.key });
+      setId("");
+      setName("");
+      setCaps("");
+      notify(`已注册机器 ${res.machine.id}`);
+      onChanged();
+    } catch (err) {
+      notify((err as Error).message);
+    }
+  }
+
+  function copyKey(text: string) {
+    navigator.clipboard.writeText(text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  }
+
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+
+  return (
+    <div className="space-y-5">
+      {issuedKey && (
+        <div className="rounded-xl border border-amber-500/50 bg-amber-500/10 p-4 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-amber-300 text-sm font-medium">
+              <KeyRound className="w-4 h-4" />
+              机器 {issuedKey.machineId} 的独立密钥（仅显示一次，请立即保存）
+            </div>
+            <button
+              onClick={() => setIssuedKey(null)}
+              className="text-xs text-zinc-400 hover:text-zinc-200"
+            >
+              关闭
+            </button>
+          </div>
+          <div className="flex items-center gap-2">
+            <code className="flex-1 rounded-lg bg-zinc-950 border border-zinc-800 px-3 py-2 text-xs text-emerald-300 font-mono break-all">
+              {issuedKey.key}
+            </code>
+            <button
+              onClick={() => copyKey(issuedKey.key)}
+              className="inline-flex items-center gap-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 px-3 py-2 text-xs text-zinc-100"
+            >
+              {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              {copied ? "已复制" : "复制"}
+            </button>
+          </div>
+          <pre className="rounded-lg bg-zinc-950/80 border border-zinc-800 p-2.5 text-[11px] text-zinc-300 font-mono overflow-x-auto">
+{`export MB_URL="${origin}"
+export MB_KEY="${issuedKey.key}"
+node cli/mb.mjs whoami`}
+          </pre>
+        </div>
+      )}
+
+      {identity.role === "admin" && (
+        <form
+          onSubmit={register}
+          className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3"
+        >
+          <h2 className="text-xs font-semibold text-zinc-300 uppercase tracking-wider">
+            注册新电脑并签发独立密钥
+          </h2>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <input
+              value={id}
+              onChange={(e) => setId(e.target.value)}
+              placeholder="机器 ID（如 mac-studio）"
+              className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm font-mono focus:border-emerald-500 focus:outline-none"
+            />
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="显示名称（如 书房 Mac Studio）"
+              className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
+            />
+            <input
+              value={caps}
+              onChange={(e) => setCaps(e.target.value)}
+              placeholder="能力标签（逗号分隔，如 gpu,docker）"
+              className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
+            />
+          </div>
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={!id.trim()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-3.5 py-1.5 text-xs font-medium text-white"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              注册并生成密钥
+            </button>
+          </div>
+        </form>
+      )}
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        {machines.length === 0 && (
+          <p className="text-sm text-zinc-500 col-span-full text-center py-10">
+            还没有注册任何机器
+          </p>
+        )}
+        {machines.map((m) => (
+          <div
+            key={m.id}
+            className={`rounded-xl border p-4 space-y-2.5 ${
+              m.revoked_at
+                ? "border-zinc-800 bg-zinc-900/20 opacity-60"
+                : "border-zinc-800 bg-zinc-900/50"
+            }`}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      m.revoked_at
+                        ? "bg-zinc-600"
+                        : m.online
+                        ? "bg-emerald-400"
+                        : "bg-zinc-500"
+                    }`}
+                  />
+                  <span className="font-medium text-sm">{m.name}</span>
+                  <span className="font-mono text-xs text-zinc-400">({m.id})</span>
+                </div>
+                <p className="text-xs text-zinc-500">
+                  {m.revoked_at
+                    ? `已吊销 (${formatTime(m.revoked_at)})`
+                    : `最近在线: ${formatTime(m.last_seen_at)}`}
+                </p>
+              </div>
+
+              {identity.role === "admin" && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={() =>
+                      api
+                        .rotateMachineKey(m.id)
+                        .then((res) => {
+                          setIssuedKey({ machineId: m.id, key: res.key });
+                          notify(`已轮换 ${m.id} 的密钥`);
+                          onChanged();
+                        })
+                        .catch((e) => notify(e.message))
+                    }
+                    className="px-2 py-1 rounded border border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-300"
+                  >
+                    轮换密钥
+                  </button>
+                  {!m.revoked_at && (
+                    <button
+                      onClick={() =>
+                        api
+                          .revokeMachine(m.id)
+                          .then(() => {
+                            notify(`已吊销 ${m.id}`);
+                            onChanged();
+                          })
+                          .catch((e) => notify(e.message))
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-rose-500/40 hover:bg-rose-500/10 text-xs text-rose-300"
+                    >
+                      <ShieldAlert className="w-3 h-3" />
+                      吊销
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {m.capabilities.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {m.capabilities.map((c) => (
+                  <span
+                    key={c}
+                    className="px-2 py-0.5 rounded bg-zinc-800 text-[11px] font-mono text-zinc-300"
+                  >
+                    {c}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
