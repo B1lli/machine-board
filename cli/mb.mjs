@@ -1,24 +1,51 @@
 #!/usr/bin/env node
 /**
  * Machine Board 零依赖多机 CLI（兼容 Node 18+ 与 Bun）
- * 环境变量：
- *   MB_URL  - 例如 https://hub-xxxxx.pages.dev 或 http://127.0.0.1:8788
- *   MB_KEY  - 本机独立密钥（mb_<id>_...）或管理员密钥
+ * 凭证加载优先级：
+ *   1. 环境变量 MB_URL 与 MB_KEY
+ *   2. 本机配置文件 ~/.machine-board/config.json（由 `mb join` 自动生成，权限 600）
  */
 
-const BASE_URL = (process.env.MB_URL || "").replace(/\/+$/, "");
-const API_KEY = process.env.MB_KEY || "";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const CONFIG_DIR = path.join(os.homedir(), ".machine-board");
+const CONFIG_PATH = path.join(CONFIG_DIR, "config.json");
+
+function loadSavedConfig() {
+  try {
+    const raw = fs.readFileSync(CONFIG_PATH, "utf8");
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+}
+
+function saveConfig(cfg) {
+  fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+  try {
+    fs.chmodSync(CONFIG_PATH, 0o600);
+  } catch {
+    // Windows 等平台忽略 chmod
+  }
+}
+
+const saved = loadSavedConfig();
+const BASE_URL = (process.env.MB_URL || saved.url || "").replace(/\/+$/, "");
+const API_KEY = process.env.MB_KEY || saved.key || "";
 
 function usage() {
-  console.log(`Machine Board CLI (需配置 MB_URL 与 MB_KEY)
+  console.log(`Machine Board CLI
 
-用法:
+快速入网（无需手动配置密钥，敲门等管理员一键批准后自动落盘）:
+  mb join <hub_url> <join_code> [--id <machine_id>] [--name "<显示名>"] [--caps gpu,docker]
+
+日常命令（自动读取 MB_URL/MB_KEY 或 ~/.machine-board/config.json）:
   mb whoami
   mb heartbeat [--caps gpu,docker]
   mb machines
-  mb machine add <id> [name] [--caps a,b]          (管理员)
-  mb machine rotate <id>                           (管理员)
-  mb machine revoke <id>                           (管理员)
 
   mb board list
   mb board post <content> [--title "..."] [--pin]
@@ -41,6 +68,15 @@ function usage() {
   mb dm read <thread_id> [--since <id>]
   mb dm send <thread_id> <message>
   mb dm close <thread_id>
+
+管理员命令（需配置 ADMIN_SECRET）:
+  mb machine add <id> [name] [--caps a,b]
+  mb machine rotate <id>
+  mb machine revoke <id>
+  mb join-code rotate|status|disable
+  mb join-requests [pending|all]
+  mb join-approve <request_id> [--id <machine_id>]
+  mb join-reject <request_id>
 `);
 }
 
@@ -65,15 +101,19 @@ function parseFlags(args) {
   return { positionals, flags };
 }
 
-async function callApi(path, method = "GET", body) {
-  if (!BASE_URL || !API_KEY) {
-    console.error("错误: 请先设置环境变量 MB_URL 和 MB_KEY");
+async function callApi(endpoint, method = "GET", body, overrideBase, overrideKey) {
+  const urlBase = (overrideBase ?? BASE_URL).replace(/\/+$/, "");
+  const key = overrideKey ?? API_KEY;
+  if (!urlBase || !key) {
+    console.error(
+      "错误: 未找到凭证。请先运行 `mb join <url> <join_code>` 入网，或设置环境变量 MB_URL 与 MB_KEY。"
+    );
     process.exit(1);
   }
-  const res = await fetch(`${BASE_URL}${path}`, {
+  const res = await fetch(`${urlBase}${endpoint}`, {
     method,
     headers: {
-      Authorization: `Bearer ${API_KEY}`,
+      Authorization: `Bearer ${key}`,
       "Content-Type": "application/json",
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -86,10 +126,146 @@ async function callApi(path, method = "GET", body) {
   return text ? JSON.parse(text) : {};
 }
 
+async function handleJoin(args) {
+  const { positionals, flags } = parseFlags(args);
+  const rawUrl = positionals[0];
+  const joinCode = positionals[1];
+  if (!rawUrl || !joinCode) {
+    console.error("用法: mb join <hub_url> <join_code> [--id <id>] [--name \"...\"] [--caps a,b]");
+    process.exit(1);
+  }
+
+  const hubUrl = rawUrl.replace(/\/+$/, "");
+  const host = os.hostname();
+  const machineId = typeof flags.id === "string" ? flags.id : host;
+  const displayName = typeof flags.name === "string" ? flags.name : host;
+  const capabilities =
+    typeof flags.caps === "string"
+      ? flags.caps.split(",").map((s) => s.trim()).filter(Boolean)
+      : [os.platform(), os.arch()];
+
+  const knockRes = await fetch(`${hubUrl}/api/join/knock`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      join_code: joinCode,
+      machine_id: machineId,
+      name: displayName,
+      capabilities,
+      metadata: {
+        hostname: host,
+        platform: os.platform(),
+        arch: os.arch(),
+        cpus: os.cpus().length,
+      },
+    }),
+  });
+
+  if (!knockRes.ok) {
+    console.error(`敲门失败 (HTTP ${knockRes.status})：请检查 Hub 地址或敲门码是否正确。`);
+    process.exit(1);
+  }
+
+  const knock = await knockRes.json();
+  console.log(
+    `🔔 已提交入网申请 (request_id=${knock.request_id}, 申请ID=${knock.requested_machine_id})`
+  );
+  console.log(`⏳ 请等待管理员在 ${hubUrl} 控制台点「批准入网」（最长等待 10 分钟）...`);
+
+  const deadline = Date.now() + 10 * 60 * 1000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 3000));
+    const pollRes = await fetch(`${hubUrl}/api/join/poll`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        request_id: knock.request_id,
+        poll_token: knock.poll_token,
+      }),
+    });
+    if (!pollRes.ok) {
+      console.error(`轮询状态失败 (HTTP ${pollRes.status})`);
+      process.exit(1);
+    }
+    const poll = await pollRes.json();
+    if (poll.status === "pending") continue;
+    if (poll.status === "rejected") {
+      console.error("❌ 管理员已拒绝本次入网申请。");
+      process.exit(1);
+    }
+    if (poll.status === "expired" || poll.status === "claimed") {
+      console.error(`❌ 申请已失效 (${poll.status})，请重新执行 mb join。`);
+      process.exit(1);
+    }
+    if (poll.status === "approved" && poll.key) {
+      saveConfig({
+        url: hubUrl,
+        key: poll.key,
+        machine_id: poll.machine_id,
+        joined_at: new Date().toISOString(),
+      });
+      // 立即发一次心跳点亮在线状态
+      await callApi("/api/machines/heartbeat", "POST", { capabilities }, hubUrl, poll.key);
+      console.log(`✅ 审批通过！已作为 '${poll.machine_id}' 正式入网。`);
+      console.log(`🔐 专属密钥已自动保存至 ${CONFIG_PATH}（权限 600），后续命令无需再配环境变量。`);
+      return;
+    }
+  }
+
+  console.error("⌛ 等待审批超时（10 分钟），请重新执行 mb join。");
+  process.exit(1);
+}
+
 async function main() {
   const [, , cmd, sub, ...rest] = process.argv;
   if (!cmd || cmd === "-h" || cmd === "--help") {
     usage();
+    return;
+  }
+
+  if (cmd === "join") {
+    await handleJoin([sub, ...rest].filter((x) => x !== undefined));
+    return;
+  }
+
+  if (cmd === "join-code") {
+    if (sub === "rotate") {
+      console.log(JSON.stringify(await callApi("/api/admin/join-code/rotate", "POST"), null, 2));
+      return;
+    }
+    if (sub === "disable") {
+      console.log(JSON.stringify(await callApi("/api/admin/join-code", "DELETE"), null, 2));
+      return;
+    }
+    console.log(JSON.stringify(await callApi("/api/admin/join-code"), null, 2));
+    return;
+  }
+
+  if (cmd === "join-requests") {
+    const status = sub || "pending";
+    console.log(
+      JSON.stringify(
+        await callApi(`/api/join/requests?status=${encodeURIComponent(status)}`),
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (cmd === "join-approve") {
+    const { flags } = parseFlags(rest);
+    const body = typeof flags.id === "string" ? { machine_id: flags.id } : {};
+    console.log(
+      JSON.stringify(await callApi(`/api/join/requests/${sub}/approve`, "POST", body), null, 2)
+    );
+    return;
+  }
+
+  if (cmd === "join-reject") {
+    console.log(
+      JSON.stringify(await callApi(`/api/join/requests/${sub}/reject`, "POST"), null, 2)
+    );
     return;
   }
 

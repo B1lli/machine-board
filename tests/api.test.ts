@@ -317,3 +317,135 @@ describe("Board, Inbox, Tasks, and DM Threads", () => {
     ).toBe(409);
   });
 });
+
+describe("Knock-and-Approve Join Flow", () => {
+  it("returns silent 404 for invalid/unconfigured join code and invalid poll tokens", async () => {
+    // 未配置敲门码时静默 404
+    const noCode = await req("/api/join/knock", {
+      method: "POST",
+      body: JSON.stringify({ join_code: "knock_anything", machine_id: "mac-new" }),
+    });
+    expect(noCode.status).toBe(404);
+    expect(await noCode.text()).toBe("");
+
+    // 管理员生成敲门码
+    const rot = await req("/api/admin/join-code/rotate", { method: "POST" }, ADMIN_SECRET);
+    expect(rot.status).toBe(200);
+    const { join_code } = (await rot.json()) as { join_code: string };
+    expect(join_code.startsWith("knock_")).toBe(true);
+
+    // 错误敲门码仍返回静默 404
+    expect(
+      (
+        await req("/api/join/knock", {
+          method: "POST",
+          body: JSON.stringify({ join_code: "knock_wrong", machine_id: "mac-new" }),
+        })
+      ).status
+    ).toBe(404);
+
+    // 错误 poll_token 返回静默 404
+    expect(
+      (
+        await req("/api/join/poll", {
+          method: "POST",
+          body: JSON.stringify({ request_id: "req_none", poll_token: "bad" }),
+        })
+      ).status
+    ).toBe(404);
+  });
+
+  it("supports knock -> admin approve -> one-time key pickup (burn after read) -> full machine access", async () => {
+    const rot = await req("/api/admin/join-code/rotate", { method: "POST" }, ADMIN_SECRET);
+    const { join_code } = (await rot.json()) as { join_code: string };
+
+    // 新电脑敲门
+    const knockRes = await req("/api/join/knock", {
+      method: "POST",
+      body: JSON.stringify({
+        join_code,
+        machine_id: "Colleague-MacBook.local",
+        name: "同事的 MacBook",
+        capabilities: ["macos", "agent"],
+        metadata: { os: "darwin", arch: "arm64" },
+      }),
+    });
+    expect(knockRes.status).toBe(201);
+    const { request_id, poll_token, requested_machine_id } = (await knockRes.json()) as {
+      request_id: string;
+      poll_token: string;
+      requested_machine_id: string;
+    };
+    expect(requested_machine_id).toBe("colleague-macbook");
+
+    // 审批前轮询为 pending，不泄露任何密钥
+    const poll1 = await req("/api/join/poll", {
+      method: "POST",
+      body: JSON.stringify({ request_id, poll_token }),
+    });
+    expect(poll1.status).toBe(200);
+    expect(await poll1.json()).toEqual({ status: "pending" });
+
+    // 管理员列表可见待审批请求，且不包含敏感字段
+    const listRes = await req("/api/join/requests?status=pending", {}, ADMIN_SECRET);
+    const { requests } = (await listRes.json()) as { requests: Record<string, unknown>[] };
+    expect(requests.length).toBe(1);
+    expect(requests[0].poll_token_hash).toBeUndefined();
+    expect(requests[0].issued_key_plaintext).toBeUndefined();
+
+    // 管理员一键批准
+    const approveRes = await req(
+      `/api/join/requests/${request_id}/approve`,
+      { method: "POST", body: JSON.stringify({}) },
+      ADMIN_SECRET
+    );
+    expect(approveRes.status).toBe(200);
+
+    // 第一次 poll 领走正式独立密钥
+    const poll2 = await req("/api/join/poll", {
+      method: "POST",
+      body: JSON.stringify({ request_id, poll_token }),
+    });
+    const picked = (await poll2.json()) as { status: string; machine_id: string; key: string };
+    expect(picked.status).toBe("approved");
+    expect(picked.machine_id).toBe("colleague-macbook");
+    expect(picked.key.startsWith("mb_colleague-macbook_")).toBe(true);
+
+    // 第二次 poll 返回 claimed，密钥已擦除不可重领
+    const poll3 = await req("/api/join/poll", {
+      method: "POST",
+      body: JSON.stringify({ request_id, poll_token }),
+    });
+    expect(await poll3.json()).toEqual({ status: "claimed" });
+
+    // 使用领到的密钥可正常入网访问
+    const meRes = await req("/api/auth/me", {}, picked.key);
+    expect(meRes.status).toBe(200);
+    expect(((await meRes.json()) as { identity: { id: string } }).identity.id).toBe(
+      "colleague-macbook"
+    );
+  });
+
+  it("allows admin to reject unknown knock requests", async () => {
+    const rot = await req("/api/admin/join-code/rotate", { method: "POST" }, ADMIN_SECRET);
+    const { join_code } = (await rot.json()) as { join_code: string };
+
+    const knockRes = await req("/api/join/knock", {
+      method: "POST",
+      body: JSON.stringify({ join_code, machine_id: "stranger-pc" }),
+    });
+    const { request_id, poll_token } = (await knockRes.json()) as {
+      request_id: string;
+      poll_token: string;
+    };
+
+    const rej = await req(`/api/join/requests/${request_id}/reject`, { method: "POST" }, ADMIN_SECRET);
+    expect(rej.status).toBe(200);
+
+    const poll = await req("/api/join/poll", {
+      method: "POST",
+      body: JSON.stringify({ request_id, poll_token }),
+    });
+    expect(await poll.json()).toEqual({ status: "rejected" });
+  });
+});

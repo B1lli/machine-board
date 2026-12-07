@@ -7,12 +7,19 @@ import {
   SESSION_COOKIE_NAME,
   SESSION_TTL_SECONDS,
 } from "./auth";
-import { generateId, generateMachineKey, randomHex, sha256Hex } from "./crypto";
+import {
+  generateId,
+  generateMachineKey,
+  randomHex,
+  sha256Hex,
+  timingSafeEqualSecret,
+} from "./crypto";
 import type {
   AppVariables,
   BoardPostRow,
   Env,
   InboxMessageRow,
+  JoinRequestRow,
   MachineRow,
   TaskRow,
   TaskStatus,
@@ -22,6 +29,61 @@ import type {
 
 const MACHINE_ID_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/;
 const ONLINE_WINDOW_MS = 5 * 60 * 1000;
+const JOIN_KEY_PICKUP_TTL_MS = 10 * 60 * 1000; // 批准后 10 分钟内有效，领完即焚
+const MAX_PENDING_JOIN_REQUESTS = 50;
+
+function sanitizeMachineId(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/\.local$/, "")
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^[^a-z0-9]+/, "")
+    .replace(/-+$/, "")
+    .slice(0, 32);
+  if (MACHINE_ID_RE.test(cleaned)) return cleaned;
+  return `node-${randomHex(3)}`;
+}
+
+async function verifyJoinCode(
+  db: D1Database,
+  env: Env,
+  candidate: string
+): Promise<boolean> {
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+
+  const row = await db
+    .prepare("SELECT value FROM settings WHERE key = 'join_code_hash'")
+    .first<{ value: string }>();
+
+  if (row?.value) {
+    const candidateHash = await sha256Hex(trimmed);
+    return timingSafeEqualSecret(candidateHash, row.value);
+  }
+
+  const envCode = env.JOIN_CODE?.trim();
+  if (envCode) {
+    return timingSafeEqualSecret(trimmed, envCode);
+  }
+  return false;
+}
+
+function formatJoinRequest(row: JoinRequestRow) {
+  return {
+    id: row.id,
+    requested_machine_id: row.requested_machine_id,
+    display_name: row.display_name,
+    capabilities: parseJsonSafe<string[]>(row.capabilities, []),
+    metadata: parseJsonSafe<Record<string, unknown>>(row.metadata, {}),
+    source_ip: row.source_ip,
+    status: row.status,
+    approved_machine_id: row.approved_machine_id,
+    key_expires_at: row.key_expires_at,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -124,11 +186,269 @@ export function createApp() {
     return c.json({ ok: true });
   });
 
+  // =========================================================================
+  // Knock-and-Approve 敲门入网（无需登录，但敲门码或取件凭证无效时一律静默 404）
+  // =========================================================================
+  app.post("/api/join/knock", async (c) => {
+    const body = await c.req
+      .json<{
+        join_code?: string;
+        machine_id?: string;
+        name?: string;
+        capabilities?: string[];
+        metadata?: Record<string, unknown>;
+      }>()
+      .catch(() => null);
+
+    if (!body?.join_code || !(await verifyJoinCode(c.env.DB, c.env, body.join_code))) {
+      return c.body(null, 404);
+    }
+
+    const pendingCount = await c.env.DB.prepare(
+      "SELECT COUNT(*) as cnt FROM join_requests WHERE status = 'pending'"
+    ).first<{ cnt: number }>();
+    if ((pendingCount?.cnt ?? 0) >= MAX_PENDING_JOIN_REQUESTS) {
+      return c.json({ error: "Too many pending join requests" }, 429);
+    }
+
+    const requestedId = sanitizeMachineId(body.machine_id || body.name || "");
+    const displayName = (body.name || requestedId).trim().slice(0, 64);
+    const capabilities = Array.isArray(body.capabilities)
+      ? body.capabilities.map((s) => String(s).trim()).filter(Boolean).slice(0, 20)
+      : [];
+    const metadata =
+      body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata)
+        ? body.metadata
+        : {};
+    const sourceIp =
+      c.req.header("cf-connecting-ip") ||
+      c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
+      "";
+
+    const requestId = generateId("req");
+    const pollToken = randomHex(24);
+    const pollTokenHash = await sha256Hex(pollToken);
+    const ts = nowIso();
+
+    await c.env.DB.prepare(
+      `INSERT INTO join_requests
+        (id, requested_machine_id, display_name, capabilities, metadata, source_ip, poll_token_hash, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+    )
+      .bind(
+        requestId,
+        requestedId,
+        displayName,
+        JSON.stringify(capabilities),
+        JSON.stringify(metadata),
+        sourceIp,
+        pollTokenHash,
+        ts,
+        ts
+      )
+      .run();
+
+    return c.json(
+      {
+        request_id: requestId,
+        requested_machine_id: requestedId,
+        poll_token: pollToken,
+        status: "pending",
+      },
+      201
+    );
+  });
+
+  app.post("/api/join/poll", async (c) => {
+    const body = await c.req
+      .json<{ request_id?: string; poll_token?: string }>()
+      .catch(() => null);
+    const requestId = body?.request_id?.trim() ?? "";
+    const pollToken = body?.poll_token?.trim() ?? "";
+    if (!requestId || !pollToken) {
+      return c.body(null, 404);
+    }
+
+    const row = await c.env.DB.prepare("SELECT * FROM join_requests WHERE id = ?")
+      .bind(requestId)
+      .first<JoinRequestRow>();
+    if (!row) {
+      return c.body(null, 404);
+    }
+
+    const tokenHash = await sha256Hex(pollToken);
+    if (!(await timingSafeEqualSecret(tokenHash, row.poll_token_hash))) {
+      return c.body(null, 404);
+    }
+
+    if (row.status === "pending" || row.status === "rejected" || row.status === "claimed" || row.status === "expired") {
+      return c.json({ status: row.status });
+    }
+
+    // status === 'approved'：检查过期并执行一次性领完即焚
+    const ts = nowIso();
+    if (!row.issued_key_plaintext || (row.key_expires_at && row.key_expires_at <= ts)) {
+      await c.env.DB.prepare(
+        "UPDATE join_requests SET status = 'expired', issued_key_plaintext = NULL, updated_at = ? WHERE id = ?"
+      )
+        .bind(ts, requestId)
+        .run();
+      return c.json({ status: "expired" });
+    }
+
+    const claimRes = await c.env.DB.prepare(
+      "UPDATE join_requests SET status = 'claimed', issued_key_plaintext = NULL, updated_at = ? WHERE id = ? AND status = 'approved'"
+    )
+      .bind(ts, requestId)
+      .run();
+
+    if (!claimRes.meta.changes) {
+      return c.json({ status: "claimed" });
+    }
+
+    return c.json({
+      status: "approved",
+      machine_id: row.approved_machine_id,
+      key: row.issued_key_plaintext,
+    });
+  });
+
   // 其余所有 /api/* 路由强制鉴权；未认证返回静默 404
   app.use("/api/*", requireAuth);
 
   app.get("/api/auth/me", (c) => {
     return c.json({ identity: c.get("identity") });
+  });
+
+  // =========================================================================
+  // Admin: 敲门码管理与入网申请审批
+  // =========================================================================
+  app.get("/api/admin/join-code", requireAdmin, async (c) => {
+    const row = await c.env.DB.prepare(
+      "SELECT updated_at FROM settings WHERE key = 'join_code_hash'"
+    ).first<{ updated_at: string }>();
+    const configured = Boolean(row || c.env.JOIN_CODE?.trim());
+    return c.json({
+      configured,
+      source: row ? "database" : c.env.JOIN_CODE?.trim() ? "env" : null,
+      updated_at: row?.updated_at ?? null,
+    });
+  });
+
+  app.post("/api/admin/join-code/rotate", requireAdmin, async (c) => {
+    const joinCode = `knock_${randomHex(12)}`;
+    const hash = await sha256Hex(joinCode);
+    const ts = nowIso();
+
+    await c.env.DB.prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES ('join_code_hash', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    )
+      .bind(hash, ts)
+      .run();
+
+    return c.json({ join_code: joinCode, updated_at: ts });
+  });
+
+  app.delete("/api/admin/join-code", requireAdmin, async (c) => {
+    await c.env.DB.prepare("DELETE FROM settings WHERE key = 'join_code_hash'").run();
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/join/requests", requireAdmin, async (c) => {
+    const status = c.req.query("status") ?? "pending";
+    const { results } =
+      status === "all"
+        ? await c.env.DB.prepare(
+            "SELECT * FROM join_requests ORDER BY created_at DESC LIMIT 100"
+          ).all<JoinRequestRow>()
+        : await c.env.DB.prepare(
+            "SELECT * FROM join_requests WHERE status = ? ORDER BY created_at DESC LIMIT 100"
+          )
+            .bind(status)
+            .all<JoinRequestRow>();
+
+    return c.json({ requests: results.map(formatJoinRequest) });
+  });
+
+  app.post("/api/join/requests/:id/approve", requireAdmin, async (c) => {
+    const requestId = c.req.param("id");
+    const reqRow = await c.env.DB.prepare("SELECT * FROM join_requests WHERE id = ?")
+      .bind(requestId)
+      .first<JoinRequestRow>();
+
+    if (!reqRow) return c.json({ error: "Join request not found" }, 404);
+    if (reqRow.status !== "pending") {
+      return c.json({ error: `Join request is already '${reqRow.status}'` }, 409);
+    }
+
+    const body = await c.req
+      .json<{ machine_id?: string; name?: string; capabilities?: string[] }>()
+      .catch(() => ({} as { machine_id?: string; name?: string; capabilities?: string[] }));
+
+    let machineId = body.machine_id?.trim().toLowerCase() || reqRow.requested_machine_id;
+    if (!MACHINE_ID_RE.test(machineId)) {
+      return c.json(
+        { error: "Machine id must be 2-32 chars: lowercase letters, digits, - or _" },
+        400
+      );
+    }
+
+    const existing = await c.env.DB.prepare("SELECT id FROM machines WHERE id = ?")
+      .bind(machineId)
+      .first();
+    if (existing) {
+      if (body.machine_id) {
+        return c.json({ error: "Machine id already exists" }, 409);
+      }
+      // 自动加短后缀避免撞名
+      machineId = `${machineId.slice(0, 26)}-${randomHex(2)}`;
+    }
+
+    const name = body.name?.trim() || reqRow.display_name || machineId;
+    const capabilities = Array.isArray(body.capabilities)
+      ? body.capabilities.map((s) => String(s).trim()).filter(Boolean)
+      : parseJsonSafe<string[]>(reqRow.capabilities, []);
+
+    const key = generateMachineKey(machineId);
+    const keyHash = await sha256Hex(key);
+    const ts = nowIso();
+    const expiresAt = new Date(Date.now() + JOIN_KEY_PICKUP_TTL_MS).toISOString();
+
+    await c.env.DB.prepare(
+      "INSERT INTO machines (id, name, key_hash, capabilities, metadata, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+    )
+      .bind(machineId, name, keyHash, JSON.stringify(capabilities), reqRow.metadata, ts)
+      .run();
+
+    await c.env.DB.prepare(
+      `UPDATE join_requests
+       SET status = 'approved', approved_machine_id = ?, issued_key_plaintext = ?, key_expires_at = ?, updated_at = ?
+       WHERE id = ? AND status = 'pending'`
+    )
+      .bind(machineId, key, expiresAt, ts, requestId)
+      .run();
+
+    const machine = await c.env.DB.prepare(
+      "SELECT id, name, capabilities, metadata, last_seen_at, revoked_at, created_at FROM machines WHERE id = ?"
+    )
+      .bind(machineId)
+      .first<MachineRow>();
+
+    return c.json({ machine: formatMachine(machine!), request_id: requestId });
+  });
+
+  app.post("/api/join/requests/:id/reject", requireAdmin, async (c) => {
+    const requestId = c.req.param("id");
+    const res = await c.env.DB.prepare(
+      "UPDATE join_requests SET status = 'rejected', issued_key_plaintext = NULL, updated_at = ? WHERE id = ? AND status = 'pending'"
+    )
+      .bind(nowIso(), requestId)
+      .run();
+    if (!res.meta.changes) {
+      return c.json({ error: "Pending join request not found" }, 404);
+    }
+    return c.json({ ok: true });
   });
 
   // =========================================================================

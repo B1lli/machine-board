@@ -1,6 +1,7 @@
 export interface Env {
   DB: D1Database;
   ADMIN_SECRET?: string;
+  JOIN_CODE?: string;
 }
 
 export type AuthIdentity =
@@ -92,4 +93,27 @@ export interface ThreadMessageRow {
   sender_name: string;
   body: string;
   created_at: string;
+}
+
+export type JoinRequestStatus =
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "claimed"
+  | "expired";
+
+export interface JoinRequestRow {
+  id: string;
+  requested_machine_id: string;
+  display_name: string;
+  capabilities: string;
+  metadata: string;
+  source_ip: string;
+  poll_token_hash: string;
+  status: JoinRequestStatus;
+  approved_machine_id: string | null;
+  issued_key_plaintext: string | null;
+  key_expires_at: string | null;
+  created_at: string;
+  updated_at: string;
 }

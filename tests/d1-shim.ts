@@ -1,18 +1,20 @@
 import { Database } from "bun:sqlite";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 /**
- * 轻量 D1Database 适配器，基于 bun:sqlite 内存库并执行真实 migrations/0001_init.sql。
+ * 轻量 D1Database 适配器，基于 bun:sqlite 内存库并按序执行 migrations/*.sql。
  */
 export function createTestD1(): D1Database {
   const sqlite = new Database(":memory:");
   sqlite.exec("PRAGMA foreign_keys = ON;");
-  const migrationSql = readFileSync(
-    join(import.meta.dir, "..", "migrations", "0001_init.sql"),
-    "utf8"
-  );
-  sqlite.exec(migrationSql);
+  const migrationsDir = join(import.meta.dir, "..", "migrations");
+  const files = readdirSync(migrationsDir)
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  for (const file of files) {
+    sqlite.exec(readFileSync(join(migrationsDir, file), "utf8"));
+  }
 
   function makeStatement(query: string, bound: unknown[] = []) {
     return {

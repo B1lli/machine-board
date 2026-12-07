@@ -89,6 +89,26 @@ export interface ThreadMessage {
   created_at: string;
 }
 
+export interface JoinRequest {
+  id: string;
+  requested_machine_id: string;
+  display_name: string;
+  capabilities: string[];
+  metadata: Record<string, unknown>;
+  source_ip: string;
+  status: "pending" | "approved" | "rejected" | "claimed" | "expired";
+  approved_machine_id: string | null;
+  key_expires_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface JoinCodeStatus {
+  configured: boolean;
+  source: "database" | "env" | null;
+  updated_at: string | null;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     credentials: "same-origin",
@@ -225,4 +245,23 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ status }),
     }),
+
+  getJoinCodeStatus: () => request<JoinCodeStatus>("/api/admin/join-code"),
+  rotateJoinCode: () =>
+    request<{ join_code: string; updated_at: string }>("/api/admin/join-code/rotate", {
+      method: "POST",
+    }),
+  disableJoinCode: () =>
+    request<{ ok: boolean }>("/api/admin/join-code", { method: "DELETE" }),
+  listJoinRequests: (status = "pending") =>
+    request<{ requests: JoinRequest[] }>(
+      `/api/join/requests?status=${encodeURIComponent(status)}`
+    ),
+  approveJoinRequest: (id: string, data?: { machine_id?: string; name?: string }) =>
+    request<{ machine: Machine; request_id: string }>(`/api/join/requests/${id}/approve`, {
+      method: "POST",
+      body: JSON.stringify(data ?? {}),
+    }),
+  rejectJoinRequest: (id: string) =>
+    request<{ ok: boolean }>(`/api/join/requests/${id}/reject`, { method: "POST" }),
 };

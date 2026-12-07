@@ -22,6 +22,8 @@ import {
   type AuthIdentity,
   type BoardPost,
   type InboxMessage,
+  type JoinCodeStatus,
+  type JoinRequest,
   type Machine,
   type TaskItem,
   type TaskStatus,
@@ -65,6 +67,8 @@ export function App() {
   const [inbox, setInbox] = useState<InboxMessage[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
+  const [joinRequests, setJoinRequests] = useState<JoinRequest[]>([]);
+  const [joinCodeStatus, setJoinCodeStatus] = useState<JoinCodeStatus | null>(null);
   const [loadingData, setLoadingData] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -88,6 +92,14 @@ export function App() {
       setInbox(iRes.messages);
       setTasks(tRes.tasks);
       setThreads(thRes.threads);
+      if (identity?.role === "admin") {
+        const [jrRes, jcRes] = await Promise.all([
+          api.listJoinRequests("pending"),
+          api.getJoinCodeStatus(),
+        ]);
+        setJoinRequests(jrRes.requests);
+        setJoinCodeStatus(jcRes);
+      }
     } catch (err) {
       const e = err as Error & { status?: number };
       if (e.status === 404 || e.status === 401) {
@@ -98,7 +110,7 @@ export function App() {
     } finally {
       setLoadingData(false);
     }
-  }, [notify]);
+  }, [identity?.role, notify]);
 
   useEffect(() => {
     api
@@ -229,11 +241,12 @@ export function App() {
               { id: "inbox", label: "收件箱", icon: Inbox, badge: unreadCount },
               { id: "tasks", label: "任务中心", icon: ListTodo, badge: activeTaskCount },
               { id: "threads", label: "私聊话题", icon: MessageSquare, badge: threads.length },
-              { id: "machines", label: "机器与密钥", icon: Server, badge: activeMachines.length },
+              { id: "machines", label: "机器与密钥", icon: Server, badge: activeMachines.length, alertBadge: joinRequests.length },
             ] as const
           ).map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
+            const alertCount = "alertBadge" in item ? item.alertBadge : 0;
             return (
               <button
                 key={item.id}
@@ -253,6 +266,11 @@ export function App() {
                     }`}
                   >
                     {item.badge}
+                  </span>
+                )}
+                {alertCount > 0 && (
+                  <span className="ml-0.5 px-1.5 py-0.2 rounded-full text-[10px] bg-amber-500 text-zinc-950 font-semibold">
+                    {alertCount} 待审
                   </span>
                 )}
               </button>
@@ -300,6 +318,8 @@ export function App() {
         {tab === "machines" && (
           <MachinesPanel
             machines={machines}
+            joinRequests={joinRequests}
+            joinCodeStatus={joinCodeStatus}
             identity={identity}
             onChanged={refreshAll}
             notify={notify}
@@ -1188,11 +1208,15 @@ function ThreadsPanel({
  * ========================================================================== */
 function MachinesPanel({
   machines,
+  joinRequests,
+  joinCodeStatus,
   identity,
   onChanged,
   notify,
 }: {
   machines: Machine[];
+  joinRequests: JoinRequest[];
+  joinCodeStatus: JoinCodeStatus | null;
   identity: AuthIdentity;
   onChanged: () => void;
   notify: (m: string) => void;
@@ -1203,7 +1227,9 @@ function MachinesPanel({
   const [issuedKey, setIssuedKey] = useState<{ machineId: string; key: string } | null>(
     null
   );
-  const [copied, setCopied] = useState(false);
+  const [issuedJoinCode, setIssuedJoinCode] = useState<string | null>(null);
+  const [approveIdDraft, setApproveIdDraft] = useState<Record<string, string>>({});
+  const [copied, setCopied] = useState<string | null>(null);
 
   async function register(e: React.FormEvent) {
     e.preventDefault();
@@ -1228,16 +1254,213 @@ function MachinesPanel({
     }
   }
 
-  function copyKey(text: string) {
+  function copyText(tag: string, text: string) {
     navigator.clipboard.writeText(text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    setCopied(tag);
+    setTimeout(() => setCopied((cur) => (cur === tag ? null : cur)), 2000);
   }
 
   const origin = typeof window !== "undefined" ? window.location.origin : "";
+  const universalPrompt = issuedJoinCode
+    ? `请下载 https://raw.githubusercontent.com/B1lli/machine-board/main/cli/mb.mjs 保存到 ~/.local/bin/mb.mjs，并执行：\nnode ~/.local/bin/mb.mjs join "${origin}" "${issuedJoinCode}"\n等待我在控制台点「批准」后，它会自动领走本机专属密钥并保存到 ~/.machine-board/config.json。之后即可用 node ~/.local/bin/mb.mjs 收发收件箱、任务和私聊话题。`
+    : "";
 
   return (
     <div className="space-y-5">
+      {/* 1. 待审批敲门入网请求（管理员） */}
+      {identity.role === "admin" && joinRequests.length > 0 && (
+        <div className="rounded-xl border border-amber-500/50 bg-amber-500/10 p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-xs font-semibold text-amber-300 uppercase tracking-wider">
+              待审批入网申请 ({joinRequests.length})
+            </h2>
+            <span className="text-[11px] text-amber-200/80">
+              批准后对方将一次性领走独立 MB_KEY（10 分钟内有效，领完即焚）
+            </span>
+          </div>
+          <div className="space-y-2.5">
+            {joinRequests.map((req) => (
+              <div
+                key={req.id}
+                className="rounded-lg border border-amber-500/30 bg-zinc-950/80 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-medium text-sm text-zinc-100">
+                      {req.display_name}
+                    </span>
+                    <span className="font-mono text-xs text-amber-300">
+                      ({req.requested_machine_id})
+                    </span>
+                    {req.source_ip && (
+                      <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400">
+                        IP: {req.source_ip}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-zinc-400 font-mono truncate">
+                    {req.id} · {formatTime(req.created_at)}
+                    {req.capabilities.length > 0
+                      ? ` · caps: ${req.capabilities.join(",")}`
+                      : ""}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  <input
+                    value={approveIdDraft[req.id] ?? req.requested_machine_id}
+                    onChange={(e) =>
+                      setApproveIdDraft((prev) => ({
+                        ...prev,
+                        [req.id]: e.target.value,
+                      }))
+                    }
+                    placeholder="最终机器 ID"
+                    className="w-36 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs font-mono focus:border-emerald-500 focus:outline-none"
+                  />
+                  <button
+                    onClick={() =>
+                      api
+                        .approveJoinRequest(req.id, {
+                          machine_id:
+                            (approveIdDraft[req.id] ?? req.requested_machine_id).trim(),
+                        })
+                        .then((res) => {
+                          notify(`已批准 ${res.machine.id} 入网`);
+                          onChanged();
+                        })
+                        .catch((e) => notify(e.message))
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white"
+                  >
+                    批准入网
+                  </button>
+                  <button
+                    onClick={() =>
+                      api
+                        .rejectJoinRequest(req.id)
+                        .then(() => {
+                          notify("已拒绝该入网申请");
+                          onChanged();
+                        })
+                        .catch((e) => notify(e.message))
+                    }
+                    className="px-2.5 py-1.5 rounded-lg border border-rose-500/40 hover:bg-rose-500/10 text-xs text-rose-300"
+                  >
+                    拒绝
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* 2. 敲门码管理（管理员） */}
+      {identity.role === "admin" && (
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div>
+              <h2 className="text-xs font-semibold text-zinc-300 uppercase tracking-wider">
+                通用敲门码（同一句 Prompt 快速入网 + 人工审批）
+              </h2>
+              <p className="text-xs text-zinc-400 mt-0.5">
+                {joinCodeStatus?.configured
+                  ? `已启用敲门入网（更新于 ${formatTime(joinCodeStatus.updated_at)}）· 拿到敲门码仅能提交申请，必须你点批准才发密钥`
+                  : "当前未启用敲门码，点击右侧按钮生成一个即可给任意电脑/同事发统一 Prompt 入网"}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() =>
+                  api
+                    .rotateJoinCode()
+                    .then((res) => {
+                      setIssuedJoinCode(res.join_code);
+                      notify("已生成新敲门码（旧码立即失效）");
+                      onChanged();
+                    })
+                    .catch((e) => notify(e.message))
+                }
+                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white"
+              >
+                {joinCodeStatus?.configured ? "轮换敲门码" : "生成敲门码"}
+              </button>
+              {joinCodeStatus?.configured && (
+                <button
+                  onClick={() =>
+                    api
+                      .disableJoinCode()
+                      .then(() => {
+                        setIssuedJoinCode(null);
+                        notify("已关闭敲门入网");
+                        onChanged();
+                      })
+                      .catch((e) => notify(e.message))
+                  }
+                  className="px-2.5 py-1.5 rounded-lg border border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-400"
+                >
+                  关闭敲门
+                </button>
+              )}
+            </div>
+          </div>
+
+          {issuedJoinCode && (
+            <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/5 p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-emerald-300">
+                  新敲门码（仅展示一次，可直接复制下方通用 Prompt 保存到备忘录）
+                </span>
+                <button
+                  onClick={() => setIssuedJoinCode(null)}
+                  className="text-xs text-zinc-400 hover:text-zinc-200"
+                >
+                  收起
+                </button>
+              </div>
+              <div className="flex items-center gap-2">
+                <code className="flex-1 rounded bg-zinc-950 border border-zinc-800 px-2.5 py-1.5 text-xs text-emerald-300 font-mono">
+                  {issuedJoinCode}
+                </code>
+                <button
+                  onClick={() => copyText("joinCode", issuedJoinCode)}
+                  className="inline-flex items-center gap-1 rounded bg-zinc-800 hover:bg-zinc-700 px-2.5 py-1.5 text-xs text-zinc-100"
+                >
+                  {copied === "joinCode" ? (
+                    <Check className="w-3.5 h-3.5" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  {copied === "joinCode" ? "已复制" : "复制码"}
+                </button>
+              </div>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] text-zinc-400">
+                    发给任意 Agent 的一模一样通用 Prompt：
+                  </span>
+                  <button
+                    onClick={() => copyText("prompt", universalPrompt)}
+                    className="inline-flex items-center gap-1 rounded bg-emerald-600/80 hover:bg-emerald-500 px-2 py-1 text-[11px] text-white"
+                  >
+                    {copied === "prompt" ? (
+                      <Check className="w-3 h-3" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    {copied === "prompt" ? "已复制 Prompt" : "复制通用 Prompt"}
+                  </button>
+                </div>
+                <pre className="rounded bg-zinc-950 border border-zinc-800 p-2.5 text-[11px] text-zinc-200 whitespace-pre-wrap break-all font-mono">
+                  {universalPrompt}
+                </pre>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {issuedKey && (
         <div className="rounded-xl border border-amber-500/50 bg-amber-500/10 p-4 space-y-2.5">
           <div className="flex items-center justify-between">
@@ -1257,11 +1480,15 @@ function MachinesPanel({
               {issuedKey.key}
             </code>
             <button
-              onClick={() => copyKey(issuedKey.key)}
+              onClick={() => copyText("machineKey", issuedKey.key)}
               className="inline-flex items-center gap-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 px-3 py-2 text-xs text-zinc-100"
             >
-              {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-              {copied ? "已复制" : "复制"}
+              {copied === "machineKey" ? (
+                <Check className="w-3.5 h-3.5" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+              {copied === "machineKey" ? "已复制" : "复制"}
             </button>
           </div>
           <pre className="rounded-lg bg-zinc-950/80 border border-zinc-800 p-2.5 text-[11px] text-zinc-300 font-mono overflow-x-auto">
