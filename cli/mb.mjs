@@ -13,6 +13,8 @@ import path from "node:path";
 
 const CONFIG_DIR = path.join(os.homedir(), ".machine-board");
 const CONFIG_PATH = path.join(CONFIG_DIR, "config.json");
+const PENDING_JOIN_PATH = path.join(CONFIG_DIR, "pending_join.json");
+const JOIN_LOG_PATH = path.join(CONFIG_DIR, "join.log");
 const WORKER_PID_PATH = path.join(CONFIG_DIR, "worker.pid");
 const WORKER_LOG_PATH = path.join(CONFIG_DIR, "worker.log");
 
@@ -176,55 +178,118 @@ async function handleJoin(args) {
   }
 
   const knock = await knockRes.json();
+  fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  const pendingState = {
+    hub_url: hubUrl,
+    request_id: knock.request_id,
+    poll_token: knock.poll_token,
+    requested_machine_id: knock.requested_machine_id,
+    capabilities,
+    start_worker: Boolean(flags["start-worker"]),
+    created_at: new Date().toISOString(),
+  };
+  fs.writeFileSync(PENDING_JOIN_PATH, JSON.stringify(pendingState, null, 2) + "\n", {
+    mode: 0o600,
+  });
+
   console.log(
     `🔔 已提交入网申请 (request_id=${knock.request_id}, 申请ID=${knock.requested_machine_id})`
   );
+
+  if (!flags.foreground) {
+    const outFd = fs.openSync(JOIN_LOG_PATH, "a");
+    const child = spawn(process.execPath, [process.argv[1], "join-wait"], {
+      detached: true,
+      stdio: ["ignore", outFd, outFd],
+      env: process.env,
+    });
+    child.unref();
+    console.log(
+      `⏳ 已转入后台自动等待管理员批准 (pid=${child.pid}，日志: ${JOIN_LOG_PATH})，前台安全返回，不会受命令超时影响。`
+    );
+    console.log(
+      `   管理员在 ${hubUrl} 点「批准入网」后，后台会自动保存密钥${pendingState.start_worker ? "并拉起常驻 worker" : ""}。`
+    );
+    return;
+  }
+
   console.log(`⏳ 请等待管理员在 ${hubUrl} 控制台点「批准入网」（最长等待 10 分钟）...`);
+  await handleJoinWait();
+}
+
+async function handleJoinWait() {
+  let pending;
+  try {
+    pending = JSON.parse(fs.readFileSync(PENDING_JOIN_PATH, "utf8"));
+  } catch {
+    console.error("错误: 未找到待审批入网记录 (~/.machine-board/pending_join.json)");
+    process.exit(1);
+  }
+
+  const log = (msg) => console.log(`[${new Date().toISOString()}] ${msg}`);
+  log(`join-wait started for ${pending.request_id} (${pending.requested_machine_id})`);
 
   const deadline = Date.now() + 10 * 60 * 1000;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 3000));
-    const pollRes = await fetch(`${hubUrl}/api/join/poll`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        request_id: knock.request_id,
-        poll_token: knock.poll_token,
-      }),
-    });
-    if (!pollRes.ok) {
-      console.error(`轮询状态失败 (HTTP ${pollRes.status})`);
-      process.exit(1);
-    }
-    const poll = await pollRes.json();
-    if (poll.status === "pending") continue;
-    if (poll.status === "rejected") {
-      console.error("❌ 管理员已拒绝本次入网申请。");
-      process.exit(1);
-    }
-    if (poll.status === "expired" || poll.status === "claimed") {
-      console.error(`❌ 申请已失效 (${poll.status})，请重新执行 mb join。`);
-      process.exit(1);
-    }
-    if (poll.status === "approved" && poll.key) {
-      saveConfig({
-        url: hubUrl,
-        key: poll.key,
-        machine_id: poll.machine_id,
-        joined_at: new Date().toISOString(),
+    try {
+      const pollRes = await fetch(`${pending.hub_url}/api/join/poll`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          request_id: pending.request_id,
+          poll_token: pending.poll_token,
+        }),
       });
-      // 立即发一次心跳点亮在线状态
-      await callApi("/api/machines/heartbeat", "POST", { capabilities }, hubUrl, poll.key);
-      console.log(`✅ 审批通过！已作为 '${poll.machine_id}' 正式入网。`);
-      console.log(`🔐 专属密钥已自动保存至 ${CONFIG_PATH}（权限 600），后续命令无需再配环境变量。`);
-      if (flags["start-worker"]) {
-        await startWorkerDaemon([]);
+      if (!pollRes.ok) {
+        log(`poll returned HTTP ${pollRes.status}`);
+        continue;
       }
-      return;
+      const poll = await pollRes.json();
+      if (poll.status === "pending") continue;
+      if (poll.status === "rejected") {
+        log("❌ 管理员已拒绝本次入网申请。");
+        try {
+          fs.unlinkSync(PENDING_JOIN_PATH);
+        } catch {}
+        process.exit(1);
+      }
+      if (poll.status === "expired" || poll.status === "claimed") {
+        log(`❌ 申请已失效 (${poll.status})。`);
+        try {
+          fs.unlinkSync(PENDING_JOIN_PATH);
+        } catch {}
+        process.exit(1);
+      }
+      if (poll.status === "approved" && poll.key) {
+        saveConfig({
+          url: pending.hub_url,
+          key: poll.key,
+          machine_id: poll.machine_id,
+          joined_at: new Date().toISOString(),
+        });
+        try {
+          fs.unlinkSync(PENDING_JOIN_PATH);
+        } catch {}
+        await callApi(
+          "/api/machines/heartbeat",
+          "POST",
+          { capabilities: pending.capabilities || [] },
+          pending.hub_url,
+          poll.key
+        );
+        log(`✅ 审批通过！已作为 '${poll.machine_id}' 正式入网，密钥已保存至 ${CONFIG_PATH}。`);
+        if (pending.start_worker) {
+          await startWorkerDaemon([]);
+        }
+        return;
+      }
+    } catch (err) {
+      log(`poll error: ${err.message}`);
     }
   }
 
-  console.error("⌛ 等待审批超时（10 分钟），请重新执行 mb join。");
+  log("⌛ 等待审批超时（10 分钟）。");
   process.exit(1);
 }
 
@@ -565,6 +630,11 @@ async function main() {
 
   if (cmd === "join") {
     await handleJoin([sub, ...rest].filter((x) => x !== undefined));
+    return;
+  }
+
+  if (cmd === "join-wait") {
+    await handleJoinWait();
     return;
   }
 
