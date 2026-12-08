@@ -1262,7 +1262,7 @@ function MachinesPanel({
 
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const universalPrompt = issuedJoinCode
-    ? `请下载 https://raw.githubusercontent.com/B1lli/machine-board/main/cli/mb.mjs 保存到 ~/.local/bin/mb.mjs，并执行：\nnode ~/.local/bin/mb.mjs join "${origin}" "${issuedJoinCode}"\n等待我在控制台点「批准」后，它会自动领走本机专属密钥并保存到 ~/.machine-board/config.json。之后即可用 node ~/.local/bin/mb.mjs 收发收件箱、任务和私聊话题。`
+    ? `请一步到位帮我接入 Machine Board 共享协作网络并启动后台常驻任务执行器：\n1. 下载最新 CLI：mkdir -p ~/.local/bin && curl -fsSL https://raw.githubusercontent.com/B1lli/machine-board/main/cli/mb.mjs -o ~/.local/bin/mb.mjs && chmod +x ~/.local/bin/mb.mjs\n2. 如果 ~/.machine-board/config.json 不存在，执行：node ~/.local/bin/mb.mjs join "${origin}" "${issuedJoinCode}" --start-worker（等待管理员批准后会自动保存专属密钥并后台拉起常驻 worker）；如果已经入网，直接执行：node ~/.local/bin/mb.mjs worker --daemon\n3. 执行 node ~/.local/bin/mb.mjs whoami 与 node ~/.local/bin/mb.mjs worker-status 确认已在线且常驻 worker 正在运行（日志位于 ~/.machine-board/worker.log），然后回报结果。`
     : "";
 
   return (

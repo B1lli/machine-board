@@ -6,12 +6,15 @@
  *   2. 本机配置文件 ~/.machine-board/config.json（由 `mb join` 自动生成，权限 600）
  */
 
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 const CONFIG_DIR = path.join(os.homedir(), ".machine-board");
 const CONFIG_PATH = path.join(CONFIG_DIR, "config.json");
+const WORKER_PID_PATH = path.join(CONFIG_DIR, "worker.pid");
+const WORKER_LOG_PATH = path.join(CONFIG_DIR, "worker.log");
 
 function loadSavedConfig() {
   try {
@@ -40,7 +43,12 @@ function usage() {
   console.log(`Machine Board CLI
 
 快速入网（无需手动配置密钥，敲门等管理员一键批准后自动落盘）:
-  mb join <hub_url> <join_code> [--id <machine_id>] [--name "<显示名>"] [--caps gpu,docker]
+  mb join <hub_url> <join_code> [--id <machine_id>] [--name "<显示名>"] [--caps gpu,docker] [--start-worker]
+
+常驻任务执行器（自动心跳 + 自动抢单 + 按 payload 的 model/thinking_effort 调 claude -p 执行并回传）:
+  mb worker [--daemon] [--interval 5] [--claude-bin claude] [--timeout-sec 600]
+  mb worker-status
+  mb worker-stop
 
 日常命令（自动读取 MB_URL/MB_KEY 或 ~/.machine-board/config.json）:
   mb whoami
@@ -57,6 +65,7 @@ function usage() {
 
   mb task list [--status pending|claimed|running|done|failed|all] [--mine]
   mb task create <to_machine_id|any> <title> [--payload "..."] [--priority 0]
+  mb task wait <task_id> [--timeout-sec 300]
   mb task claim <task_id>
   mb task start <task_id>
   mb task complete <task_id> [result]
@@ -208,12 +217,343 @@ async function handleJoin(args) {
       await callApi("/api/machines/heartbeat", "POST", { capabilities }, hubUrl, poll.key);
       console.log(`✅ 审批通过！已作为 '${poll.machine_id}' 正式入网。`);
       console.log(`🔐 专属密钥已自动保存至 ${CONFIG_PATH}（权限 600），后续命令无需再配环境变量。`);
+      if (flags["start-worker"]) {
+        await startWorkerDaemon([]);
+      }
       return;
     }
   }
 
   console.error("⌛ 等待审批超时（10 分钟），请重新执行 mb join。");
   process.exit(1);
+}
+
+function isPidAlive(pid) {
+  if (!pid || !Number.isFinite(pid)) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readWorkerPid() {
+  try {
+    const pid = Number(fs.readFileSync(WORKER_PID_PATH, "utf8").trim());
+    return Number.isFinite(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+function stopWorkerDaemon() {
+  const pid = readWorkerPid();
+  if (!pid || !isPidAlive(pid)) {
+    try {
+      fs.unlinkSync(WORKER_PID_PATH);
+    } catch {}
+    console.log("worker 未在运行。");
+    return;
+  }
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {}
+  try {
+    fs.unlinkSync(WORKER_PID_PATH);
+  } catch {}
+  console.log(`已停止 worker (pid=${pid})。`);
+}
+
+function checkWorkerStatus() {
+  const pid = readWorkerPid();
+  const alive = isPidAlive(pid);
+  console.log(
+    JSON.stringify(
+      {
+        running: alive,
+        pid: alive ? pid : null,
+        log_path: WORKER_LOG_PATH,
+      },
+      null,
+      2
+    )
+  );
+}
+
+async function startWorkerDaemon(extraArgs) {
+  fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  const oldPid = readWorkerPid();
+  if (oldPid && isPidAlive(oldPid)) {
+    try {
+      process.kill(oldPid, "SIGTERM");
+    } catch {}
+    await new Promise((r) => setTimeout(r, 300));
+  }
+
+  const outFd = fs.openSync(WORKER_LOG_PATH, "a");
+  const scriptPath = process.argv[1];
+  const filteredArgs = extraArgs.filter((a) => a !== "--daemon");
+  const child = spawn(process.execPath, [scriptPath, "worker", ...filteredArgs], {
+    detached: true,
+    stdio: ["ignore", outFd, outFd],
+    env: process.env,
+  });
+  fs.writeFileSync(WORKER_PID_PATH, `${child.pid}\n`, { mode: 0o600 });
+  child.unref();
+
+  await new Promise((r) => setTimeout(r, 800));
+  if (!isPidAlive(child.pid)) {
+    console.error(`❌ worker 启动后立即退出，请检查日志: ${WORKER_LOG_PATH}`);
+    process.exit(1);
+  }
+  console.log(`🚀 常驻 worker 已后台启动 (pid=${child.pid})，日志: ${WORKER_LOG_PATH}`);
+}
+
+function probeClaudeCli(claudeBin) {
+  const res = spawnSync(claudeBin, ["--help"], { encoding: "utf8", timeout: 10000 });
+  const text = `${res.stdout || ""}\n${res.stderr || ""}`;
+  const available = res.status === 0 || text.includes("--print") || text.includes("-p");
+  return {
+    available,
+    supportsModel: text.includes("--model"),
+    supportsEffort: text.includes("--effort"),
+    supportsOutputFormat: text.includes("--output-format"),
+  };
+}
+
+function runClaudeTask(claudeBin, caps, prompt, options) {
+  return new Promise((resolve) => {
+    const args = ["-p", prompt];
+    if (caps.supportsOutputFormat) {
+      args.push("--output-format", "text");
+    }
+    const applied = { model: null, effort: null };
+    if (options.model && caps.supportsModel) {
+      args.push("--model", String(options.model));
+      applied.model = String(options.model);
+    }
+    if (options.effort && caps.supportsEffort) {
+      args.push("--effort", String(options.effort));
+      applied.effort = String(options.effort);
+    }
+
+    const child = spawn(claudeBin, args, {
+      cwd: options.cwd || process.cwd(),
+      stdio: ["ignore", "pipe", "pipe"],
+      env: process.env,
+    });
+
+    const MAX_BYTES = 120 * 1024;
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {}
+    }, options.timeoutMs);
+
+    child.stdout.on("data", (chunk) => {
+      if (stdout.length < MAX_BYTES) stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk) => {
+      if (stderr.length < MAX_BYTES) stderr += chunk.toString("utf8");
+    });
+
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({ ok: false, error: err.message, stdout, stderr, applied });
+    });
+
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (timedOut) {
+        resolve({
+          ok: false,
+          error: `Claude execution timed out after ${Math.round(options.timeoutMs / 1000)}s`,
+          stdout,
+          stderr,
+          applied,
+        });
+        return;
+      }
+      resolve({
+        ok: code === 0,
+        error: code === 0 ? null : (stderr.trim() || `claude exited with code ${code}`),
+        stdout: stdout.trim(),
+        stderr: stderr.trim(),
+        applied,
+      });
+    });
+  });
+}
+
+async function runWorkerLoop(args) {
+  const { flags } = parseFlags(args);
+  if (flags.daemon) {
+    await startWorkerDaemon(args);
+    return;
+  }
+
+  const intervalMs = Math.max(Number(flags.interval || 5), 2) * 1000;
+  const timeoutMs = Math.max(Number(flags["timeout-sec"] || 600), 30) * 1000;
+  const claudeBin = typeof flags["claude-bin"] === "string" ? flags["claude-bin"] : "claude";
+
+  // 每次启动时重新读最新配置，避免旧变量缓存
+  const cfg = loadSavedConfig();
+  const hubUrl = (process.env.MB_URL || cfg.url || "").replace(/\/+$/, "");
+  const apiKey = process.env.MB_KEY || cfg.key || "";
+  if (!hubUrl || !apiKey) {
+    console.error("错误: worker 启动失败，未找到 MB_URL/MB_KEY 或 ~/.machine-board/config.json");
+    process.exit(1);
+  }
+
+  const claudeCaps = probeClaudeCli(claudeBin);
+  const log = (msg) => console.log(`[${new Date().toISOString()}] ${msg}`);
+  log(
+    `worker started pid=${process.pid} interval=${intervalMs}ms claude=${claudeBin} caps=${JSON.stringify(claudeCaps)}`
+  );
+
+  let lastHeartbeat = 0;
+  const sendHeartbeat = async () => {
+    try {
+      await callApi(
+        "/api/machines/heartbeat",
+        "POST",
+        {
+          metadata: {
+            hostname: os.hostname(),
+            platform: os.platform(),
+            arch: os.arch(),
+            cpus: os.cpus().length,
+            worker: {
+              pid: process.pid,
+              claude_available: claudeCaps.available,
+              supports_model: claudeCaps.supportsModel,
+              supports_effort: claudeCaps.supportsEffort,
+            },
+          },
+        },
+        hubUrl,
+        apiKey
+      );
+      lastHeartbeat = Date.now();
+    } catch (err) {
+      log(`heartbeat error: ${err.message}`);
+    }
+  };
+
+  await sendHeartbeat();
+
+  // 常驻循环
+  while (true) {
+    try {
+      if (Date.now() - lastHeartbeat >= 60_000) {
+        await sendHeartbeat();
+      }
+
+      const { tasks = [] } = await callApi(
+        "/api/tasks?status=pending&mine=1&limit=10",
+        "GET",
+        undefined,
+        hubUrl,
+        apiKey
+      );
+
+      for (const task of tasks) {
+        // 尝试原子认领
+        const claimRes = await fetch(`${hubUrl}/api/tasks/${task.id}/claim`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+          },
+        });
+        if (!claimRes.ok) {
+          continue; // 已被其他节点认领
+        }
+
+        log(`claimed task ${task.id}: ${task.title}`);
+        await callApi(`/api/tasks/${task.id}/start`, "POST", {}, hubUrl, apiKey);
+
+        let parsed = null;
+        try {
+          parsed = task.payload ? JSON.parse(task.payload) : null;
+        } catch {
+          parsed = null;
+        }
+
+        const promptText =
+          parsed && typeof parsed === "object"
+            ? parsed.instruction || parsed.prompt || `${task.title}\n\n${task.payload}`
+            : task.payload
+            ? `${task.title}\n\n${task.payload}`
+            : task.title;
+        const requestedModel =
+          parsed && typeof parsed === "object" ? parsed.model || null : null;
+        const requestedEffort =
+          parsed && typeof parsed === "object"
+            ? parsed.thinking_effort || parsed.effort || null
+            : null;
+        const requestedCwd =
+          parsed && typeof parsed === "object" && typeof parsed.cwd === "string"
+            ? parsed.cwd
+            : process.cwd();
+
+        if (!claudeCaps.available) {
+          await callApi(
+            `/api/tasks/${task.id}/fail`,
+            "POST",
+            { error: `Claude CLI '${claudeBin}' not found on worker machine` },
+            hubUrl,
+            apiKey
+          );
+          log(`failed task ${task.id}: claude binary not available`);
+          continue;
+        }
+
+        const execRes = await runClaudeTask(claudeBin, claudeCaps, promptText, {
+          model: requestedModel,
+          effort: requestedEffort,
+          cwd: requestedCwd,
+          timeoutMs,
+        });
+
+        const metaHeader = `[worker=${os.hostname()} model_requested=${requestedModel ?? "default"} model_applied=${execRes.applied.model ?? "default"} effort_requested=${requestedEffort ?? "default"} effort_applied=${execRes.applied.effort ?? "default"}]`;
+
+        if (execRes.ok) {
+          const finalResult = `${metaHeader}\n${execRes.stdout}`;
+          await callApi(
+            `/api/tasks/${task.id}/complete`,
+            "POST",
+            { result: finalResult },
+            hubUrl,
+            apiKey
+          );
+          log(`completed task ${task.id} (${finalResult.length} chars)`);
+        } else {
+          await callApi(
+            `/api/tasks/${task.id}/fail`,
+            "POST",
+            {
+              error: `${metaHeader} ${execRes.error}`,
+              result: execRes.stdout || null,
+            },
+            hubUrl,
+            apiKey
+          );
+          log(`failed task ${task.id}: ${execRes.error}`);
+        }
+      }
+    } catch (err) {
+      log(`poll loop error: ${err.message}`);
+    }
+
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
 }
 
 async function main() {
@@ -225,6 +565,21 @@ async function main() {
 
   if (cmd === "join") {
     await handleJoin([sub, ...rest].filter((x) => x !== undefined));
+    return;
+  }
+
+  if (cmd === "worker") {
+    await runWorkerLoop([sub, ...rest].filter((x) => x !== undefined));
+    return;
+  }
+
+  if (cmd === "worker-status") {
+    checkWorkerStatus();
+    return;
+  }
+
+  if (cmd === "worker-stop") {
+    stopWorkerDaemon();
     return;
   }
 
@@ -417,6 +772,27 @@ async function main() {
         )
       );
       return;
+    }
+    if (sub === "wait") {
+      const taskId = positionals[0];
+      const timeoutSec = Math.max(Number(flags["timeout-sec"] || 300), 5);
+      const deadline = Date.now() + timeoutSec * 1000;
+      while (Date.now() < deadline) {
+        const { tasks = [] } = await callApi("/api/tasks?status=all&limit=200");
+        const found = tasks.find((t) => t.id === taskId);
+        if (!found) {
+          console.error(`Task not found: ${taskId}`);
+          process.exit(1);
+        }
+        if (found.status === "done" || found.status === "failed" || found.status === "cancelled") {
+          console.log(JSON.stringify({ task: found }, null, 2));
+          if (found.status !== "done") process.exit(1);
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+      console.error(`Timed out waiting for task ${taskId} after ${timeoutSec}s`);
+      process.exit(1);
     }
     if (sub === "claim" || sub === "start" || sub === "cancel") {
       console.log(
