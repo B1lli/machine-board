@@ -79,6 +79,8 @@ function usage() {
 日常命令（自动读取 MB_URL/MB_KEY 或 ~/.machine-board/config.json）:
   mb whoami
   mb heartbeat [--caps gpu,docker] [--probe-codex] [--quota-cmd "<cmd>"] [--quota-json '{...}']
+  mb profile show
+  mb profile set [--harness antigravity|claude-code|codex-cli] [--model <current_model>] [--models-json '<json|@file>']
   mb machines
   mb quota status [machine_id]
   mb quota probe [--quota-cmd "<cmd>"] [--provider codex|claude]
@@ -155,6 +157,8 @@ const VALUE_FLAGS = new Set([
   "quota-cmd",
   "quota-interval",
   "quota-json",
+  "harness",
+  "models-json",
   "quota-provider",
   "provider",
   "stop-below",
@@ -2742,7 +2746,116 @@ async function main() {
     return;
   }
 
+  if (cmd === "profile") {
+    await handleProfileCommand(sub, rest);
+    return;
+  }
+
   usage();
+  process.exit(1);
+}
+
+function detectHarnessName() {
+  if (process.env.ANTIGRAVITY_LS_ADDRESS || process.env.ANTIGRAVITY_CONVERSATION_ID) {
+    return "antigravity";
+  }
+  if (process.env.CLAUDECODE || process.env.CLAUDE_CODE_ENTRYPOINT) {
+    return "claude-code";
+  }
+  if (process.env.CODEX_THREAD_ID || process.env.CODEX_SANDBOX) {
+    return "codex-cli";
+  }
+  return "cli";
+}
+
+function buildBaseMetadata(extra = {}) {
+  const cfg = loadSavedConfig();
+  const profile =
+    cfg.agent_profile && typeof cfg.agent_profile === "object"
+      ? cfg.agent_profile
+      : { harness: detectHarnessName(), current_model: null, models: [] };
+  return {
+    hostname: os.hostname(),
+    platform: os.platform(),
+    arch: os.arch(),
+    cpus: os.cpus().length,
+    agent_profile: profile,
+    ...extra,
+  };
+}
+
+async function handleProfileCommand(sub, rest) {
+  const cfg = loadSavedConfig();
+  if (!sub || sub === "show") {
+    console.log(
+      JSON.stringify(
+        {
+          machine_id: cfg.machine_id || null,
+          agent_profile: cfg.agent_profile || {
+            harness: detectHarnessName(),
+            current_model: null,
+            models: [],
+          },
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (sub === "set") {
+    const { flags } = parseFlags(rest);
+    const prev =
+      cfg.agent_profile && typeof cfg.agent_profile === "object" ? cfg.agent_profile : {};
+    const harness =
+      typeof flags.harness === "string" && flags.harness.trim()
+        ? flags.harness.trim().toLowerCase()
+        : prev.harness || detectHarnessName();
+    const current_model =
+      typeof flags.model === "string" && flags.model.trim()
+        ? flags.model.trim()
+        : prev.current_model ?? null;
+
+    let models = Array.isArray(prev.models) ? prev.models : [];
+    if (typeof flags["models-json"] === "string" && flags["models-json"].trim()) {
+      const rawText = flags["models-json"].startsWith("@")
+        ? fs.readFileSync(flags["models-json"].slice(1), "utf8")
+        : flags["models-json"];
+      const parsed = JSON.parse(rawText);
+      if (!Array.isArray(parsed)) {
+        console.error("错误: --models-json 必须是模型对象数组");
+        process.exit(1);
+      }
+      models = parsed.map((m) => ({
+        id: String(m.id || "").trim(),
+        efforts: Array.isArray(m.efforts) ? m.efforts.map((e) => String(e)) : [],
+        context_window:
+          typeof m.context_window === "number" && Number.isFinite(m.context_window)
+            ? m.context_window
+            : null,
+      })).filter((m) => m.id);
+    }
+
+    const nextProfile = {
+      harness,
+      current_model,
+      models,
+      updated_at: new Date().toISOString(),
+    };
+    saveConfig({ ...cfg, agent_profile: nextProfile });
+
+    // 同步到服务端 metadata
+    if (BASE_URL && API_KEY) {
+      await callApi("/api/machines/heartbeat", "POST", {
+        metadata: buildBaseMetadata({ agent_profile: nextProfile }),
+      });
+    }
+    console.log(JSON.stringify({ ok: true, agent_profile: nextProfile }, null, 2));
+    return;
+  }
+
+  console.error("用法: mb profile show | mb profile set --harness ... --model ... --models-json '[...]'");
   process.exit(1);
 }
 
@@ -2796,7 +2909,9 @@ async function runWatchLoop(args) {
   const beat = async () => {
     if (!isMachine) return;
     try {
-      await callApi("/api/machines/heartbeat", "POST", {});
+      await callApi("/api/machines/heartbeat", "POST", {
+        metadata: buildBaseMetadata(),
+      });
       lastHeartbeat = Date.now();
     } catch {
       // ignore transient heartbeat failure

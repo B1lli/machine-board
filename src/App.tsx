@@ -1787,6 +1787,17 @@ node cli/mb.mjs whoami`}
               : activeQuota?.status === "low"
               ? "bg-amber-500"
               : "bg-emerald-500";
+          const rawProfile = m.metadata?.agent_profile as
+            | {
+                harness?: string;
+                current_model?: string | null;
+                models?: Array<{
+                  id: string;
+                  efforts?: string[];
+                  context_window?: number | null;
+                }>;
+              }
+            | undefined;
 
           return (
             <div
@@ -1839,6 +1850,44 @@ node cli/mb.mjs whoami`}
                       ? `已吊销 (${formatTime(m.revoked_at)})`
                       : `最近在线: ${formatTime(m.last_seen_at)}`}
                   </p>
+                  {rawProfile && (rawProfile.harness || rawProfile.current_model || (rawProfile.models && rawProfile.models.length > 0)) && (
+                    <div className="pt-1 space-y-1">
+                      <div className="flex items-center gap-1.5 flex-wrap text-[11px] font-mono">
+                        {rawProfile.harness && (
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
+                            {rawProfile.harness}
+                          </span>
+                        )}
+                        {rawProfile.current_model && (
+                          <span className="px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-zinc-200">
+                            active: {rawProfile.current_model}
+                          </span>
+                        )}
+                      </div>
+                      {Array.isArray(rawProfile.models) && rawProfile.models.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {rawProfile.models.map((mod) => (
+                            <span
+                              key={mod.id}
+                              className="px-1.5 py-0.5 rounded bg-zinc-950 border border-zinc-800 text-[10px] font-mono text-zinc-400"
+                            >
+                              {mod.id}
+                              {mod.efforts && mod.efforts.length > 0
+                                ? ` [${mod.efforts.join("/")}]`
+                                : ""}
+                              {mod.context_window
+                                ? ` · ${
+                                    mod.context_window >= 1_000_000
+                                      ? `${(mod.context_window / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`
+                                      : `${Math.round(mod.context_window / 1000)}k`
+                                  }`
+                                : ""}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {identity.role === "admin" && (
