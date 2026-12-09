@@ -889,9 +889,9 @@ export function buildCodexArgs(caps, prompt, options = {}) {
   return { args, effectivePrompt, applied };
 }
 
-function spawnRunnerProcess(bin, args, cwd, timeoutMs, label) {
+function spawnRunnerProcess(bin, args, cwd, timeoutMs, label, extraEnv = {}) {
   return new Promise((resolve) => {
-    const env = { ...process.env };
+    const env = { ...process.env, ...extraEnv };
     if (cwd) env.PWD = cwd;
 
     const child = spawn(bin, args, {
@@ -968,10 +968,83 @@ export async function runClaudeTask(claudeBin, caps, prompt, options = {}) {
   }
 }
 
+function buildMinimalCodexConfigToml(realConfigPath) {
+  if (!fs.existsSync(realConfigPath)) {
+    return "# minimal isolated codex home (no mcp_servers, no skills, no memories)\n";
+  }
+  try {
+    const lines = fs.readFileSync(realConfigPath, "utf8").split(/\r?\n/);
+    const kept = ["# minimal isolated codex home"];
+    let section = "";
+    const keepSection = (sec) =>
+      sec === "" ||
+      sec.startsWith("model_providers") ||
+      sec.startsWith("otel") === false && sec === "features";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const secMatch = trimmed.match(/^\[([^\]]+)\]$/);
+      if (secMatch) {
+        section = secMatch[1].trim();
+        if (section.startsWith("model_providers")) {
+          kept.push(line);
+        }
+        continue;
+      }
+      if (section === "") {
+        // 仅保留与认证/模型路由相关的顶层标量，剥离 instructions/memories/skills 等
+        if (
+          /^(model_provider|chatgpt_base_url|openai_base_url|base_url|preferred_auth_method)\s*=/.test(
+            trimmed
+          )
+        ) {
+          kept.push(line);
+        }
+      } else if (section.startsWith("model_providers")) {
+        kept.push(line);
+      }
+    }
+    return kept.join("\n") + "\n";
+  } catch {
+    return "# minimal isolated codex home\n";
+  }
+}
+
+export function createCleanCodexHome(taskId = "task", realCodexHomeOverride) {
+  const realHome =
+    realCodexHomeOverride || process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  const safeId = String(taskId || "task")
+    .replace(/[^a-zA-Z0-9_-]/g, "")
+    .slice(0, 24);
+  const cleanHome = fs.mkdtempSync(path.join(os.tmpdir(), `mb-codex-home-${safeId}-`));
+  try {
+    fs.chmodSync(cleanHome, 0o700);
+  } catch {}
+
+  const realAuth = path.join(realHome, "auth.json");
+  if (fs.existsSync(realAuth)) {
+    try {
+      fs.symlinkSync(realAuth, path.join(cleanHome, "auth.json"));
+    } catch {
+      fs.copyFileSync(realAuth, path.join(cleanHome, "auth.json"));
+      try {
+        fs.chmodSync(path.join(cleanHome, "auth.json"), 0o600);
+      } catch {}
+    }
+  }
+
+  const minimalToml = buildMinimalCodexConfigToml(path.join(realHome, "config.toml"));
+  fs.writeFileSync(path.join(cleanHome, "config.toml"), minimalToml, { mode: 0o600 });
+  return cleanHome;
+}
+
 export async function runCodexTask(codexBin, caps, prompt, options = {}) {
   const isMinimal = options.contextMode === "minimal";
   const isolatedDir = isMinimal ? createIsolatedTaskDir(options.taskId || "task") : null;
   const runCwd = isolatedDir || options.cwd || process.cwd();
+  const cleanCodexHome = isMinimal
+    ? createCleanCodexHome(options.taskId || "task", options.realCodexHome)
+    : null;
   const outputFile =
     options.outputFile ??
     (caps.supportsOutputLastMessage
@@ -991,7 +1064,8 @@ export async function runCodexTask(codexBin, caps, prompt, options = {}) {
       args,
       runCwd,
       options.timeoutMs || 600_000,
-      "Codex"
+      "Codex",
+      cleanCodexHome ? { CODEX_HOME: cleanCodexHome } : {}
     );
     let finalStdout = res.stdout;
     if (outputFile && fs.existsSync(outputFile)) {
@@ -1000,7 +1074,14 @@ export async function runCodexTask(codexBin, caps, prompt, options = {}) {
         if (lastMsg) finalStdout = lastMsg;
       } catch {}
     }
-    return { ...res, stdout: finalStdout, applied, args, cwd: runCwd };
+    return {
+      ...res,
+      stdout: finalStdout,
+      applied,
+      args,
+      cwd: runCwd,
+      codexHome: cleanCodexHome,
+    };
   } finally {
     if (outputFile) {
       try {
@@ -1010,6 +1091,11 @@ export async function runCodexTask(codexBin, caps, prompt, options = {}) {
     if (isolatedDir) {
       try {
         fs.rmSync(isolatedDir, { recursive: true, force: true });
+      } catch {}
+    }
+    if (cleanCodexHome) {
+      try {
+        fs.rmSync(cleanCodexHome, { recursive: true, force: true });
       } catch {}
     }
   }
@@ -1024,6 +1110,7 @@ export function formatTaskMetaHeader(plan, execRes, hostname = os.hostname()) {
     `input_chars=${plan.inputChars}`,
     `est_tokens=${plan.estTokens}`,
     `isolated_cwd=${plan.contextMode === "minimal" ? "tmp" : "none"}`,
+    ...(execRes?.codexHome ? ["isolated_codex_home=tmp"] : []),
     `model_requested=${plan.model ?? "default"}`,
     `model_applied=${execRes?.applied?.model ?? "default"}`,
     `effort_requested=${plan.effort ?? "default"}`,
