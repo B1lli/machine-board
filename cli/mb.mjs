@@ -853,6 +853,7 @@ export function buildCodexArgs(caps, prompt, options = {}) {
       args.push("-s", "read-only");
       isolationFlags.push("-s");
     }
+    args.push("-c", "analytics.enabled=false");
   } else {
     if (caps.supportsSkipGitRepoCheck) {
       args.push("--skip-git-repo-check");
@@ -1010,25 +1011,28 @@ function buildMinimalCodexConfigToml(realConfigPath) {
   }
 }
 
-export function createCleanCodexHome(taskId = "task", realCodexHomeOverride) {
+export function createCleanCodexHome(_taskId = "task", realCodexHomeOverride) {
   const realHome =
     realCodexHomeOverride || process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
-  const safeId = String(taskId || "task")
-    .replace(/[^a-zA-Z0-9_-]/g, "")
-    .slice(0, 24);
-  const cleanHome = fs.mkdtempSync(path.join(os.tmpdir(), `mb-codex-home-${safeId}-`));
+  // 复用持久化纯净 CODEX_HOME，既彻底剥离 AGENTS.md/MCP/Skills/Memories，又避免每次首启重复下载 ~27MB 插件包
+  const cleanHome = path.join(CONFIG_DIR, "clean-codex-home");
+  fs.mkdirSync(cleanHome, { recursive: true, mode: 0o700 });
   try {
     fs.chmodSync(cleanHome, 0o700);
   } catch {}
 
   const realAuth = path.join(realHome, "auth.json");
+  const targetAuth = path.join(cleanHome, "auth.json");
   if (fs.existsSync(realAuth)) {
     try {
-      fs.symlinkSync(realAuth, path.join(cleanHome, "auth.json"));
-    } catch {
-      fs.copyFileSync(realAuth, path.join(cleanHome, "auth.json"));
       try {
-        fs.chmodSync(path.join(cleanHome, "auth.json"), 0o600);
+        fs.unlinkSync(targetAuth);
+      } catch {}
+      fs.symlinkSync(realAuth, targetAuth);
+    } catch {
+      fs.copyFileSync(realAuth, targetAuth);
+      try {
+        fs.chmodSync(targetAuth, 0o600);
       } catch {}
     }
   }
@@ -1091,11 +1095,6 @@ export async function runCodexTask(codexBin, caps, prompt, options = {}) {
     if (isolatedDir) {
       try {
         fs.rmSync(isolatedDir, { recursive: true, force: true });
-      } catch {}
-    }
-    if (cleanCodexHome) {
-      try {
-        fs.rmSync(cleanCodexHome, { recursive: true, force: true });
       } catch {}
     }
   }
