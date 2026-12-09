@@ -12,6 +12,8 @@ export interface AppVariables {
   identity: AuthIdentity;
 }
 
+export type QuotaStatus = "ok" | "low" | "exhausted";
+
 export interface MachineRow {
   id: string;
   name: string;
@@ -20,6 +22,70 @@ export interface MachineRow {
   last_seen_at: string | null;
   revoked_at: string | null;
   created_at: string;
+  stop_dispatch_below_pct: number | null;
+  dispatch_paused: number;
+  pause_reason: string;
+  pause_until: string | null;
+}
+
+export interface MachineQuotaRow {
+  machine_id: string;
+  provider: string;
+  remaining_pct: number | null;
+  used_pct: number | null;
+  window_label: string;
+  reset_at: string | null;
+  status: QuotaStatus;
+  reported_at: string;
+}
+
+export interface MachineQuota {
+  provider: string;
+  remaining_pct: number | null;
+  used_pct: number | null;
+  window_label: string;
+  reset_at: string | null;
+  status: QuotaStatus;
+  reported_at: string;
+}
+
+export interface GlobalQuotaPolicy {
+  stop_dispatch_below_pct: number;
+  dispatch_paused: boolean;
+  pause_reason: string;
+  pause_until: string | null;
+  updated_at: string | null;
+}
+
+export interface QuotaPolicy {
+  stop_dispatch_below_pct: number;
+  stop_dispatch_below_pct_override: number | null;
+  dispatch_paused: boolean;
+  global_paused: boolean;
+  pause_reason: string;
+  pause_until: string | null;
+  window_paused: boolean;
+}
+
+export type DispatchBlockReason =
+  | "paused"
+  | "pause_window"
+  | "exhausted"
+  | "below_threshold";
+
+export interface DispatchGate {
+  blocked: boolean;
+  reason: DispatchBlockReason | null;
+  message: string | null;
+  effective_stop_below_pct: number;
+  provider: string | null;
+  remaining_pct: number | null;
+  used_pct: number | null;
+  status: QuotaStatus | null;
+  reset_at: string | null;
+  dispatch_paused: boolean;
+  pause_reason: string;
+  pause_until: string | null;
 }
 
 export interface BoardPostRow {
@@ -66,6 +132,7 @@ export interface TaskRow {
   claimed_by: string | null;
   status: TaskStatus;
   priority: number;
+  forced: number;
   result: string | null;
   error: string | null;
   created_at: string;

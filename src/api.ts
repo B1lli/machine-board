@@ -2,6 +2,57 @@ export type AuthIdentity =
   | { role: "admin"; id: "admin"; name: "Admin" }
   | { role: "machine"; id: string; name: string };
 
+export type QuotaStatus = "ok" | "low" | "exhausted";
+
+export interface MachineQuota {
+  provider: string;
+  remaining_pct: number | null;
+  used_pct: number | null;
+  window_label: string;
+  reset_at: string | null;
+  status: QuotaStatus;
+  reported_at: string;
+}
+
+export interface GlobalQuotaPolicy {
+  stop_dispatch_below_pct: number;
+  dispatch_paused: boolean;
+  pause_reason: string;
+  pause_until: string | null;
+  updated_at: string | null;
+}
+
+export interface QuotaPolicy {
+  stop_dispatch_below_pct: number;
+  stop_dispatch_below_pct_override: number | null;
+  dispatch_paused: boolean;
+  global_paused: boolean;
+  pause_reason: string;
+  pause_until: string | null;
+  window_paused: boolean;
+}
+
+export type DispatchBlockReason =
+  | "paused"
+  | "pause_window"
+  | "exhausted"
+  | "below_threshold";
+
+export interface DispatchGate {
+  blocked: boolean;
+  reason: DispatchBlockReason | null;
+  message: string | null;
+  effective_stop_below_pct: number;
+  provider: string | null;
+  remaining_pct: number | null;
+  used_pct: number | null;
+  status: QuotaStatus | null;
+  reset_at: string | null;
+  dispatch_paused: boolean;
+  pause_reason: string;
+  pause_until: string | null;
+}
+
 export interface Machine {
   id: string;
   name: string;
@@ -11,6 +62,10 @@ export interface Machine {
   revoked_at: string | null;
   created_at: string;
   online: boolean;
+  quota: MachineQuota | null;
+  quotas: MachineQuota[];
+  quota_policy: QuotaPolicy;
+  dispatch_gate: DispatchGate;
 }
 
 export interface BoardPost {
@@ -57,6 +112,7 @@ export interface TaskItem {
   claimed_by: string | null;
   status: TaskStatus;
   priority: number;
+  forced?: boolean;
   result: string | null;
   error: string | null;
   created_at: string;
@@ -121,14 +177,23 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   if (!res.ok) {
     let message = `HTTP ${res.status}`;
+    let data: Record<string, unknown> | undefined;
     try {
-      const data = (await res.json()) as { error?: string };
-      if (data?.error) message = data.error;
+      data = (await res.json()) as Record<string, unknown>;
+      if (typeof data?.error === "string" && data.error) {
+        message = data.error;
+      }
     } catch {
       // ignore empty body (e.g. silent 404)
     }
-    const err = new Error(message) as Error & { status?: number };
+    const err = new Error(message) as Error & {
+      status?: number;
+      code?: string;
+      data?: Record<string, unknown>;
+    };
     err.status = res.status;
+    if (typeof data?.code === "string") err.code = data.code;
+    err.data = data;
     throw err;
   }
 
@@ -159,6 +224,32 @@ export const api = {
     }),
   revokeMachine: (id: string) =>
     request<{ ok: boolean }>(`/api/machines/${id}/revoke`, { method: "POST" }),
+
+  getGlobalQuotaPolicy: () =>
+    request<{ policy: GlobalQuotaPolicy }>("/api/quota-policy"),
+  updateGlobalQuotaPolicy: (data: {
+    stop_dispatch_below_pct?: number;
+    dispatch_paused?: boolean;
+    pause_reason?: string;
+    pause_until?: string | null;
+  }) =>
+    request<{ policy: GlobalQuotaPolicy }>("/api/admin/quota-policy", {
+      method: "PATCH",
+      body: JSON.stringify(data),
+    }),
+  updateMachineQuotaPolicy: (
+    id: string,
+    data: {
+      stop_dispatch_below_pct?: number | null;
+      dispatch_paused?: boolean;
+      pause_reason?: string;
+      pause_until?: string | null;
+    }
+  ) =>
+    request<{ machine: Machine }>(`/api/machines/${id}/quota-policy`, {
+      method: "PATCH",
+      body: JSON.stringify(data),
+    }),
 
   listBoard: () => request<{ posts: BoardPost[] }>("/api/board"),
   createBoardPost: (data: { title: string; content: string; pinned: boolean }) =>
@@ -199,6 +290,7 @@ export const api = {
     payload: string;
     to_machine_id: string | null;
     priority: number;
+    force?: boolean;
   }) =>
     request<{ task: TaskItem }>("/api/tasks", {
       method: "POST",

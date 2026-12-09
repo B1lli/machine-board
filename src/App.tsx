@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   Copy,
+  Gauge,
   Inbox,
   KeyRound,
   ListTodo,
   Lock,
   LogOut,
   MessageSquare,
+  Pause,
   Pin,
   PinOff,
+  Play,
   Plus,
   RefreshCw,
   Send,
@@ -21,10 +25,12 @@ import {
   api,
   type AuthIdentity,
   type BoardPost,
+  type GlobalQuotaPolicy,
   type InboxMessage,
   type JoinCodeStatus,
   type JoinRequest,
   type Machine,
+  type QuotaStatus,
   type TaskItem,
   type TaskStatus,
   type ThreadMessage,
@@ -63,6 +69,7 @@ export function App() {
 
   const [tab, setTab] = useState<TabId>("board");
   const [machines, setMachines] = useState<Machine[]>([]);
+  const [globalQuotaPolicy, setGlobalQuotaPolicy] = useState<GlobalQuotaPolicy | null>(null);
   const [posts, setPosts] = useState<BoardPost[]>([]);
   const [inbox, setInbox] = useState<InboxMessage[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
@@ -80,14 +87,16 @@ export function App() {
   const refreshAll = useCallback(async () => {
     setLoadingData(true);
     try {
-      const [mRes, bRes, iRes, tRes, thRes] = await Promise.all([
+      const [mRes, qpRes, bRes, iRes, tRes, thRes] = await Promise.all([
         api.listMachines(true),
+        api.getGlobalQuotaPolicy(),
         api.listBoard(),
         api.listInbox("all"),
         api.listTasks("all"),
         api.listThreads(),
       ]);
       setMachines(mRes.machines);
+      setGlobalQuotaPolicy(qpRes.policy);
       setPosts(bRes.posts);
       setInbox(iRes.messages);
       setTasks(tRes.tasks);
@@ -318,6 +327,7 @@ export function App() {
         {tab === "machines" && (
           <MachinesPanel
             machines={machines}
+            globalQuotaPolicy={globalQuotaPolicy}
             joinRequests={joinRequests}
             joinCodeStatus={joinCodeStatus}
             identity={identity}
@@ -671,6 +681,7 @@ function TasksPanel({
   const [payload, setPayload] = useState("");
   const [target, setTarget] = useState("any");
   const [priority, setPriority] = useState(0);
+  const [forceDispatch, setForceDispatch] = useState(false);
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [resultDraft, setResultDraft] = useState<Record<string, string>>({});
 
@@ -683,19 +694,32 @@ function TasksPanel({
         payload,
         to_machine_id: target === "any" ? null : target,
         priority,
+        ...(target !== "any" && forceDispatch ? { force: true } : {}),
       });
       setTitle("");
       setPayload("");
       setPriority(0);
+      setForceDispatch(false);
       notify("任务已派发");
       onChanged();
     } catch (err) {
-      notify((err as Error).message);
+      const e = err as Error & { code?: string; data?: Record<string, unknown> };
+      if (e.code === "QUOTA_DISPATCH_BLOCKED") {
+        const rem = e.data?.remaining_pct;
+        const resetAt = typeof e.data?.reset_at === "string" ? formatTime(e.data.reset_at) : null;
+        notify(
+          `派发被额度门控拦截: ${e.message}${rem !== null && rem !== undefined ? ` (剩余 ${rem}%)` : ""}${resetAt ? ` · 重置 ${resetAt}` : ""}`
+        );
+      } else {
+        notify(e.message);
+      }
     }
   }
 
   const filtered =
     statusFilter === "all" ? tasks : tasks.filter((t) => t.status === statusFilter);
+  const selectedTargetMachine =
+    target !== "any" ? machines.find((m) => m.id === target) ?? null : null;
 
   return (
     <div className="space-y-5">
@@ -712,15 +736,25 @@ function TasksPanel({
           />
           <select
             value={target}
-            onChange={(e) => setTarget(e.target.value)}
+            onChange={(e) => {
+              setTarget(e.target.value);
+              if (e.target.value === "any") setForceDispatch(false);
+            }}
             className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
           >
             <option value="any">任意机器抢单 (any)</option>
-            {machines.map((m) => (
-              <option key={m.id} value={m.id}>
-                指定: {m.name} ({m.id})
-              </option>
-            ))}
+            {machines.map((m) => {
+              const gateTag = m.dispatch_gate?.blocked
+                ? " [已停派]"
+                : m.quota?.remaining_pct !== null && m.quota?.remaining_pct !== undefined
+                ? ` [余 ${m.quota.remaining_pct}%]`
+                : "";
+              return (
+                <option key={m.id} value={m.id}>
+                  指定: {m.name} ({m.id}){gateTag}
+                </option>
+              );
+            })}
           </select>
           <select
             value={priority}
@@ -739,7 +773,25 @@ function TasksPanel({
           placeholder="任务详细说明 / JSON 参数 / 执行命令（可选）"
           className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm font-mono focus:border-emerald-500 focus:outline-none"
         />
-        <div className="flex justify-end">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div>
+            {target !== "any" && (
+              <label className="inline-flex items-center gap-2 text-xs text-zinc-400 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={forceDispatch}
+                  onChange={(e) => setForceDispatch(e.target.checked)}
+                  className="rounded border-zinc-700 bg-zinc-900"
+                />
+                <span>强制派发（忽略额度 / 暂停门控）</span>
+                {selectedTargetMachine?.dispatch_gate?.blocked && !forceDispatch && (
+                  <span className="text-amber-300">
+                    · 当前目标已触发门控，直接派发将返回 409
+                  </span>
+                )}
+              </label>
+            )}
+          </div>
           <button
             type="submit"
             disabled={!title.trim()}
@@ -804,6 +856,11 @@ function TasksPanel({
                     {t.priority > 0 && (
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300">
                         P{t.priority}
+                      </span>
+                    )}
+                    {t.forced && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-mono">
+                        force
                       </span>
                     )}
                   </div>
@@ -1206,8 +1263,27 @@ function ThreadsPanel({
 /* ============================================================================
  * 5. Machines & Keys Panel
  * ========================================================================== */
+const QUOTA_STATUS_BADGE: Record<
+  QuotaStatus,
+  { label: string; className: string }
+> = {
+  ok: {
+    label: "正常",
+    className: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+  },
+  low: {
+    label: "低额度",
+    className: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+  },
+  exhausted: {
+    label: "已耗尽",
+    className: "bg-rose-500/15 text-rose-300 border-rose-500/30",
+  },
+};
+
 function MachinesPanel({
   machines,
+  globalQuotaPolicy,
   joinRequests,
   joinCodeStatus,
   identity,
@@ -1215,6 +1291,7 @@ function MachinesPanel({
   notify,
 }: {
   machines: Machine[];
+  globalQuotaPolicy: GlobalQuotaPolicy | null;
   joinRequests: JoinRequest[];
   joinCodeStatus: JoinCodeStatus | null;
   identity: AuthIdentity;
@@ -1230,6 +1307,63 @@ function MachinesPanel({
   const [issuedJoinCode, setIssuedJoinCode] = useState<string | null>(null);
   const [approveIdDraft, setApproveIdDraft] = useState<Record<string, string>>({});
   const [copied, setCopied] = useState<string | null>(null);
+
+  const [globalThresholdDraft, setGlobalThresholdDraft] = useState<string>(
+    String(globalQuotaPolicy?.stop_dispatch_below_pct ?? 10)
+  );
+  const [globalReasonDraft, setGlobalReasonDraft] = useState<string>(
+    globalQuotaPolicy?.pause_reason ?? ""
+  );
+  const [savingGlobalPolicy, setSavingGlobalPolicy] = useState(false);
+
+  const [thresholdDrafts, setThresholdDrafts] = useState<Record<string, string>>({});
+  const [reasonDrafts, setReasonDrafts] = useState<Record<string, string>>({});
+  const [savingMachineId, setSavingMachineId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (globalQuotaPolicy) {
+      setGlobalThresholdDraft(String(globalQuotaPolicy.stop_dispatch_below_pct));
+      setGlobalReasonDraft(globalQuotaPolicy.pause_reason);
+    }
+  }, [globalQuotaPolicy]);
+
+  async function saveGlobalPolicy(patch: {
+    stop_dispatch_below_pct?: number;
+    dispatch_paused?: boolean;
+    pause_reason?: string;
+  }) {
+    setSavingGlobalPolicy(true);
+    try {
+      await api.updateGlobalQuotaPolicy(patch);
+      notify("已更新全局派发策略");
+      onChanged();
+    } catch (err) {
+      notify((err as Error).message);
+    } finally {
+      setSavingGlobalPolicy(false);
+    }
+  }
+
+  async function saveMachinePolicy(
+    machineId: string,
+    patch: {
+      stop_dispatch_below_pct?: number | null;
+      dispatch_paused?: boolean;
+      pause_reason?: string;
+      pause_until?: string | null;
+    }
+  ) {
+    setSavingMachineId(machineId);
+    try {
+      await api.updateMachineQuotaPolicy(machineId, patch);
+      notify(`已更新 ${machineId} 派发策略`);
+      onChanged();
+    } catch (err) {
+      notify((err as Error).message);
+    } finally {
+      setSavingMachineId(null);
+    }
+  }
 
   async function register(e: React.FormEvent) {
     e.preventDefault();
@@ -1500,6 +1634,94 @@ node cli/mb.mjs whoami`}
       )}
 
       {identity.role === "admin" && (
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3">
+          <div className="flex items-start justify-between gap-3 flex-wrap">
+            <div>
+              <h2 className="text-xs font-semibold text-zinc-300 uppercase tracking-wider flex items-center gap-1.5">
+                <Gauge className="w-3.5 h-3.5 text-emerald-400" />
+                全局额度监控与停止派发策略
+              </h2>
+              <p className="text-xs text-zinc-400 mt-0.5">
+                未单独配置阈值的机器继承此默认阈值；开启全局暂停后，所有机器的派发与自动抢单都会被门控拦截。
+              </p>
+            </div>
+            {globalQuotaPolicy?.dispatch_paused && (
+              <span className="text-[11px] px-2 py-0.5 rounded-full border border-rose-500/40 bg-rose-500/15 text-rose-300 font-medium">
+                全局已停派
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <label className="inline-flex items-center gap-1.5 text-xs text-zinc-300">
+              <span>默认低于</span>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                step={1}
+                value={globalThresholdDraft}
+                onChange={(e) => setGlobalThresholdDraft(e.target.value)}
+                className="w-16 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
+              />
+              <span>% 停止派发</span>
+            </label>
+            <input
+              value={globalReasonDraft}
+              onChange={(e) => setGlobalReasonDraft(e.target.value)}
+              placeholder="全局停派/备注原因（可选）"
+              className="flex-1 min-w-[180px] rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-200 placeholder:text-zinc-500 focus:border-emerald-500 focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={savingGlobalPolicy}
+              onClick={() => {
+                const num = Number(globalThresholdDraft);
+                if (!Number.isFinite(num) || num < 0 || num > 100) {
+                  notify("全局阈值必须是 0-100 的数字");
+                  return;
+                }
+                saveGlobalPolicy({
+                  stop_dispatch_below_pct: num,
+                  pause_reason: globalReasonDraft.trim(),
+                });
+              }}
+              className="px-3 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-xs text-zinc-100 border border-zinc-700"
+            >
+              保存全局阈值
+            </button>
+            <button
+              type="button"
+              disabled={savingGlobalPolicy}
+              onClick={() =>
+                saveGlobalPolicy({
+                  dispatch_paused: !globalQuotaPolicy?.dispatch_paused,
+                  pause_reason: globalReasonDraft.trim(),
+                })
+              }
+              className={`inline-flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-medium disabled:opacity-50 ${
+                globalQuotaPolicy?.dispatch_paused
+                  ? "bg-emerald-600 hover:bg-emerald-500 text-white"
+                  : "border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300"
+              }`}
+            >
+              {globalQuotaPolicy?.dispatch_paused ? (
+                <>
+                  <Play className="w-3 h-3" />
+                  恢复全局派发
+                </>
+              ) : (
+                <>
+                  <Pause className="w-3 h-3" />
+                  全局暂停派发
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {identity.role === "admin" && (
         <form
           onSubmit={register}
           className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3"
@@ -1546,89 +1768,298 @@ node cli/mb.mjs whoami`}
             还没有注册任何机器
           </p>
         )}
-        {machines.map((m) => (
-          <div
-            key={m.id}
-            className={`rounded-xl border p-4 space-y-2.5 ${
-              m.revoked_at
-                ? "border-zinc-800 bg-zinc-900/20 opacity-60"
-                : "border-zinc-800 bg-zinc-900/50"
-            }`}
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div className="space-y-0.5">
-                <div className="flex items-center gap-2">
-                  <span
-                    className={`w-2 h-2 rounded-full ${
-                      m.revoked_at
-                        ? "bg-zinc-600"
-                        : m.online
-                        ? "bg-emerald-400"
-                        : "bg-zinc-500"
-                    }`}
-                  />
-                  <span className="font-medium text-sm">{m.name}</span>
-                  <span className="font-mono text-xs text-zinc-400">({m.id})</span>
-                </div>
-                <p className="text-xs text-zinc-500">
-                  {m.revoked_at
-                    ? `已吊销 (${formatTime(m.revoked_at)})`
-                    : `最近在线: ${formatTime(m.last_seen_at)}`}
-                </p>
-              </div>
+        {machines.map((m) => {
+          const gate = m.dispatch_gate;
+          const policy = m.quota_policy;
+          const activeQuota = m.quota;
+          const remainingPct =
+            activeQuota?.remaining_pct !== null && activeQuota?.remaining_pct !== undefined
+              ? Math.max(0, Math.min(100, activeQuota.remaining_pct))
+              : null;
+          const thresholdVal =
+            thresholdDrafts[m.id] ?? String(policy?.stop_dispatch_below_pct ?? 10);
+          const reasonVal = reasonDrafts[m.id] ?? policy?.pause_reason ?? "";
+          const savingThis = savingMachineId === m.id;
 
-              {identity.role === "admin" && (
-                <div className="flex items-center gap-1.5">
-                  <button
-                    onClick={() =>
-                      api
-                        .rotateMachineKey(m.id)
-                        .then((res) => {
-                          setIssuedKey({ machineId: m.id, key: res.key });
-                          notify(`已轮换 ${m.id} 的密钥`);
-                          onChanged();
-                        })
-                        .catch((e) => notify(e.message))
-                    }
-                    className="px-2 py-1 rounded border border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-300"
-                  >
-                    轮换密钥
-                  </button>
-                  {!m.revoked_at && (
+          const barColor =
+            activeQuota?.status === "exhausted" || gate?.blocked
+              ? "bg-rose-500"
+              : activeQuota?.status === "low"
+              ? "bg-amber-500"
+              : "bg-emerald-500";
+
+          return (
+            <div
+              key={m.id}
+              className={`rounded-xl border p-4 space-y-3 ${
+                m.revoked_at
+                  ? "border-zinc-800 bg-zinc-900/20 opacity-60"
+                  : gate?.blocked
+                  ? "border-rose-500/40 bg-zinc-900/60"
+                  : "border-zinc-800 bg-zinc-900/50"
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="space-y-1 min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        m.revoked_at
+                          ? "bg-zinc-600"
+                          : m.online
+                          ? "bg-emerald-400"
+                          : "bg-zinc-500"
+                      }`}
+                    />
+                    <span className="font-medium text-sm">{m.name}</span>
+                    <span className="font-mono text-xs text-zinc-400">({m.id})</span>
+                    {!m.revoked_at && activeQuota && (
+                      <span
+                        className={`text-[10px] px-1.5 py-0.5 rounded-full border font-medium ${
+                          QUOTA_STATUS_BADGE[activeQuota.status].className
+                        }`}
+                      >
+                        {QUOTA_STATUS_BADGE[activeQuota.status].label}
+                      </span>
+                    )}
+                    {!m.revoked_at && gate?.blocked && (
+                      <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-full border border-rose-500/40 bg-rose-500/15 text-rose-300 font-medium">
+                        <AlertTriangle className="w-2.5 h-2.5" />
+                        已停派
+                      </span>
+                    )}
+                    {!m.revoked_at && !activeQuota && !gate?.blocked && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded-full border border-zinc-700 bg-zinc-800/70 text-zinc-400">
+                        未上报额度
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-zinc-500">
+                    {m.revoked_at
+                      ? `已吊销 (${formatTime(m.revoked_at)})`
+                      : `最近在线: ${formatTime(m.last_seen_at)}`}
+                  </p>
+                </div>
+
+                {identity.role === "admin" && (
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       onClick={() =>
                         api
-                          .revokeMachine(m.id)
-                          .then(() => {
-                            notify(`已吊销 ${m.id}`);
+                          .rotateMachineKey(m.id)
+                          .then((res) => {
+                            setIssuedKey({ machineId: m.id, key: res.key });
+                            notify(`已轮换 ${m.id} 的密钥`);
                             onChanged();
                           })
                           .catch((e) => notify(e.message))
                       }
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-rose-500/40 hover:bg-rose-500/10 text-xs text-rose-300"
+                      className="px-2 py-1 rounded border border-zinc-700 hover:bg-zinc-800 text-xs text-zinc-300"
                     >
-                      <ShieldAlert className="w-3 h-3" />
-                      吊销
+                      轮换密钥
                     </button>
+                    {!m.revoked_at && (
+                      <button
+                        onClick={() =>
+                          api
+                            .revokeMachine(m.id)
+                            .then(() => {
+                              notify(`已吊销 ${m.id}`);
+                              onChanged();
+                            })
+                            .catch((e) => notify(e.message))
+                        }
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-rose-500/40 hover:bg-rose-500/10 text-xs text-rose-300"
+                      >
+                        <ShieldAlert className="w-3 h-3" />
+                        吊销
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* 额度进度条与重置时间 */}
+              {!m.revoked_at && activeQuota && (
+                <div className="rounded-lg border border-zinc-800/90 bg-zinc-950/70 p-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between text-xs gap-2 flex-wrap">
+                    <span className="font-mono text-zinc-300 uppercase">
+                      {activeQuota.provider}
+                      {activeQuota.window_label ? ` · ${activeQuota.window_label}` : ""}
+                    </span>
+                    <span className="font-mono text-zinc-200">
+                      剩余 {remainingPct !== null ? `${remainingPct}%` : "-"}
+                      {activeQuota.used_pct !== null ? (
+                        <span className="text-zinc-500"> (已用 {activeQuota.used_pct}%)</span>
+                      ) : null}
+                    </span>
+                  </div>
+                  <div className="relative h-2 w-full rounded-full bg-zinc-800 overflow-hidden">
+                    <div
+                      className={`h-full transition-all ${barColor}`}
+                      style={{ width: `${remainingPct ?? 0}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400 gap-2 flex-wrap">
+                    <span>预计重置: {formatTime(activeQuota.reset_at)}</span>
+                    <span>
+                      停派线: {policy?.stop_dispatch_below_pct ?? 10}% · 上报{" "}
+                      {formatTime(activeQuota.reported_at)}
+                    </span>
+                  </div>
+                  {m.quotas.length > 1 && (
+                    <div className="pt-1 border-t border-zinc-800/80 flex flex-wrap gap-2 text-[11px] text-zinc-400 font-mono">
+                      {m.quotas
+                        .filter((q) => q.provider !== activeQuota.provider)
+                        .map((q) => (
+                          <span key={q.provider}>
+                            {q.provider}
+                            {q.window_label ? `(${q.window_label})` : ""}: 余{" "}
+                            {q.remaining_pct ?? "-"}%
+                          </span>
+                        ))}
+                    </div>
                   )}
                 </div>
               )}
-            </div>
 
-            {m.capabilities.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {m.capabilities.map((c) => (
-                  <span
-                    key={c}
-                    className="px-2 py-0.5 rounded bg-zinc-800 text-[11px] font-mono text-zinc-300"
-                  >
-                    {c}
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-        ))}
+              {!m.revoked_at && gate?.blocked && gate.message && (
+                <p className="text-[11px] text-rose-300/90 bg-rose-500/10 border border-rose-500/30 rounded-lg px-2.5 py-1.5">
+                  门控拦截中: {gate.message}
+                </p>
+              )}
+
+              {/* 管理员快捷配置：停止阈值与暂停/恢复开关 */}
+              {identity.role === "admin" && !m.revoked_at && (
+                <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/50 p-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <label className="inline-flex items-center gap-1.5 text-xs text-zinc-300">
+                      <span>低于</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={thresholdVal}
+                        onChange={(e) =>
+                          setThresholdDrafts((prev) => ({
+                            ...prev,
+                            [m.id]: e.target.value,
+                          }))
+                        }
+                        className="w-14 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                      />
+                      <span>% 停止派发</span>
+                      <span className="text-[10px] text-zinc-500">
+                        (
+                        {policy?.stop_dispatch_below_pct_override !== null &&
+                        policy?.stop_dispatch_below_pct_override !== undefined
+                          ? "单机独立"
+                          : "继承全局"}
+                        )
+                      </span>
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={savingThis}
+                        onClick={() => {
+                          const num = Number(thresholdVal);
+                          if (!Number.isFinite(num) || num < 0 || num > 100) {
+                            notify("阈值必须是 0-100 之间的数字");
+                            return;
+                          }
+                          saveMachinePolicy(m.id, {
+                            stop_dispatch_below_pct: num,
+                          });
+                        }}
+                        className="px-2 py-1 rounded border border-zinc-700 hover:bg-zinc-800 disabled:opacity-50 text-[11px] text-zinc-200"
+                      >
+                        保存阈值
+                      </button>
+                      {policy?.stop_dispatch_below_pct_override !== null &&
+                        policy?.stop_dispatch_below_pct_override !== undefined && (
+                          <button
+                            type="button"
+                            disabled={savingThis}
+                            onClick={() => {
+                              setThresholdDrafts((prev) => {
+                                const next = { ...prev };
+                                delete next[m.id];
+                                return next;
+                              });
+                              saveMachinePolicy(m.id, {
+                                stop_dispatch_below_pct: null,
+                              });
+                            }}
+                            className="px-2 py-1 rounded border border-zinc-800 hover:bg-zinc-800 disabled:opacity-50 text-[11px] text-zinc-400"
+                          >
+                            继承全局
+                          </button>
+                        )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <input
+                      value={reasonVal}
+                      onChange={(e) =>
+                        setReasonDrafts((prev) => ({
+                          ...prev,
+                          [m.id]: e.target.value,
+                        }))
+                      }
+                      placeholder="暂停/停派原因备注（可选）"
+                      className="flex-1 min-w-[140px] rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200 placeholder:text-zinc-500 focus:border-emerald-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={savingThis}
+                      onClick={() => {
+                        const nextPaused = !policy?.dispatch_paused;
+                        saveMachinePolicy(m.id, {
+                          dispatch_paused: nextPaused,
+                          pause_reason: reasonVal.trim(),
+                          ...(nextPaused ? {} : { pause_until: null }),
+                        });
+                      }}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-medium disabled:opacity-50 ${
+                        policy?.dispatch_paused
+                          ? "bg-emerald-600 hover:bg-emerald-500 text-white"
+                          : "border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300"
+                      }`}
+                    >
+                      {policy?.dispatch_paused ? (
+                        <>
+                          <Play className="w-3 h-3" />
+                          恢复派发
+                        </>
+                      ) : (
+                        <>
+                          <Pause className="w-3 h-3" />
+                          暂停派发
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {m.capabilities.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {m.capabilities.map((c) => (
+                    <span
+                      key={c}
+                      className="px-2 py-0.5 rounded bg-zinc-800 text-[11px] font-mono text-zinc-300"
+                    >
+                      {c}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
     </div>
   );

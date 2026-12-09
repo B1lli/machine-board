@@ -449,3 +449,463 @@ describe("Knock-and-Approve Join Flow", () => {
     expect(await poll.json()).toEqual({ status: "rejected" });
   });
 });
+
+describe("Quota Monitoring & Stop-Dispatch Gate", () => {
+  async function registerMachine(id: string, name: string): Promise<string> {
+    const res = await req(
+      "/api/machines",
+      { method: "POST", body: JSON.stringify({ id, name }) },
+      ADMIN_SECRET
+    );
+    expect(res.status).toBe(201);
+    const data = (await res.json()) as { key: string };
+    return data.key;
+  }
+
+  it("reports quota telemetry via heartbeat, validates inputs, and allows dispatch above threshold", async () => {
+    const keyCodex = await registerMachine("vm-codex", "Colleague Codex");
+    const resetAt = new Date(Date.now() + 3_600_000).toISOString();
+
+    const badHb = await req(
+      "/api/machines/heartbeat",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          quota: { provider: "codex", remaining_pct: 120 },
+        }),
+      },
+      keyCodex
+    );
+    expect(badHb.status).toBe(400);
+
+    const hbRes = await req(
+      "/api/machines/heartbeat",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          metadata: { worker: { exec: "codex" } },
+          quota: {
+            provider: "codex",
+            remaining_pct: 42,
+            window_label: "5h",
+            reset_at: resetAt,
+          },
+        }),
+      },
+      keyCodex
+    );
+    expect(hbRes.status).toBe(200);
+    const hbData = (await hbRes.json()) as {
+      quotas: { provider: string; remaining_pct: number; used_pct: number; status: string }[];
+      dispatch_gate: { blocked: boolean };
+    };
+    expect(hbData.quotas[0].provider).toBe("codex");
+    expect(hbData.quotas[0].remaining_pct).toBe(42);
+    expect(hbData.quotas[0].used_pct).toBe(58);
+    expect(hbData.quotas[0].status).toBe("ok");
+    expect(hbData.dispatch_gate.blocked).toBe(false);
+
+    // 正常派发成功
+    const dispatchRes = await req(
+      "/api/tasks",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          title: "Normal Codex task",
+          to_machine_id: "vm-codex",
+        }),
+      },
+      ADMIN_SECRET
+    );
+    expect(dispatchRes.status).toBe(201);
+  });
+
+  it("blocks targeted dispatch with 409 QUOTA_DISPATCH_BLOCKED when below threshold or exhausted, and allows force: true override", async () => {
+    const keyCodex = await registerMachine("vm-codex", "Colleague Codex");
+    const resetAt = new Date(Date.now() + 7_200_000).toISOString();
+
+    // 低于默认 10% 阈值（例如 8%）
+    await req(
+      "/api/machines/heartbeat",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          quota: {
+            provider: "codex",
+            remaining_pct: 8,
+            window_label: "weekly",
+            reset_at: resetAt,
+          },
+        }),
+      },
+      keyCodex
+    );
+
+    const blockedRes = await req(
+      "/api/tasks",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          title: "Should be blocked",
+          to_machine_id: "vm-codex",
+        }),
+      },
+      ADMIN_SECRET
+    );
+    expect(blockedRes.status).toBe(409);
+    const blockedJson = (await blockedRes.json()) as {
+      code: string;
+      reason: string;
+      remaining_pct: number;
+      reset_at: string;
+      stop_dispatch_below_pct: number;
+    };
+    expect(blockedJson.code).toBe("QUOTA_DISPATCH_BLOCKED");
+    expect(blockedJson.reason).toBe("below_threshold");
+    expect(blockedJson.remaining_pct).toBe(8);
+    expect(blockedJson.reset_at).toBe(resetAt);
+    expect(blockedJson.stop_dispatch_below_pct).toBe(10);
+
+    // force: true 允许覆盖派发，并允许该强派任务被本机认领
+    const forcedRes = await req(
+      "/api/tasks",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          title: "Urgent forced task",
+          to_machine_id: "vm-codex",
+          force: true,
+        }),
+      },
+      ADMIN_SECRET
+    );
+    expect(forcedRes.status).toBe(201);
+    const { task: forcedTask } = (await forcedRes.json()) as {
+      task: { id: string; forced: boolean };
+    };
+    expect(forcedTask.forced).toBe(true);
+
+    const mineForced = (await (
+      await req("/api/tasks?status=pending&mine=1", {}, keyCodex)
+    ).json()) as { tasks: { id: string }[]; dispatch_gate: { blocked: boolean } };
+    expect(mineForced.dispatch_gate.blocked).toBe(true);
+    expect(mineForced.tasks.map((t) => t.id)).toEqual([forcedTask.id]);
+
+    const claimForced = await req(
+      `/api/tasks/${forcedTask.id}/claim`,
+      { method: "POST" },
+      keyCodex
+    );
+    expect(claimForced.status).toBe(200);
+
+    // status='exhausted' 即使阈值为 0 也会被拦截
+    await req(
+      "/api/machines/vm-codex/quota-policy",
+      { method: "PATCH", body: JSON.stringify({ stop_dispatch_below_pct: 0 }) },
+      ADMIN_SECRET
+    );
+    await req(
+      "/api/machines/heartbeat",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          quota: { provider: "codex", status: "exhausted", reset_at: resetAt },
+        }),
+      },
+      keyCodex
+    );
+
+    const exhaustedRes = await req(
+      "/api/tasks",
+      {
+        method: "POST",
+        body: JSON.stringify({ title: "Blocked exhausted", to_machine_id: "vm-codex" }),
+      },
+      ADMIN_SECRET
+    );
+    expect(exhaustedRes.status).toBe(409);
+    const exhaustedJson = (await exhaustedRes.json()) as { code: string; reason: string };
+    expect(exhaustedJson.code).toBe("QUOTA_DISPATCH_BLOCKED");
+    expect(exhaustedJson.reason).toBe("exhausted");
+  });
+
+  it("enforces admin pause/resume toggles, time windows, and global vs per-machine threshold policies", async () => {
+    const keyA = await registerMachine("mac-a", "Mac A");
+    const keyB = await registerMachine("mac-b", "Mac B");
+
+    // 机器不能修改策略（403）
+    expect(
+      (
+        await req(
+          "/api/machines/mac-a/quota-policy",
+          { method: "PATCH", body: JSON.stringify({ dispatch_paused: true }) },
+          keyA
+        )
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await req(
+          "/api/admin/quota-policy",
+          { method: "PATCH", body: JSON.stringify({ stop_dispatch_below_pct: 20 }) },
+          keyA
+        )
+      ).status
+    ).toBe(403);
+
+    // 额度充足时手动暂停派发 -> 409
+    await req(
+      "/api/machines/heartbeat",
+      { method: "POST", body: JSON.stringify({ quota: { provider: "codex", remaining_pct: 80 } }) },
+      keyA
+    );
+    await req(
+      "/api/machines/heartbeat",
+      { method: "POST", body: JSON.stringify({ quota: { provider: "codex", remaining_pct: 25 } }) },
+      keyB
+    );
+
+    const pauseRes = await req(
+      "/api/machines/mac-a/quota-policy",
+      {
+        method: "PATCH",
+        body: JSON.stringify({ dispatch_paused: true, pause_reason: "人工暂停维护" }),
+      },
+      ADMIN_SECRET
+    );
+    expect(pauseRes.status).toBe(200);
+
+    const pausedDispatch = await req(
+      "/api/tasks",
+      { method: "POST", body: JSON.stringify({ title: "To paused A", to_machine_id: "mac-a" }) },
+      ADMIN_SECRET
+    );
+    expect(pausedDispatch.status).toBe(409);
+    const pausedBody = (await pausedDispatch.json()) as {
+      code: string;
+      reason: string;
+      dispatch_paused: boolean;
+      pause_reason: string;
+    };
+    expect(pausedBody.code).toBe("QUOTA_DISPATCH_BLOCKED");
+    expect(pausedBody.reason).toBe("paused");
+    expect(pausedBody.dispatch_paused).toBe(true);
+    expect(pausedBody.pause_reason).toBe("人工暂停维护");
+
+    // 恢复派发后正常放行
+    await req(
+      "/api/machines/mac-a/quota-policy",
+      { method: "PATCH", body: JSON.stringify({ dispatch_paused: false, pause_reason: "" }) },
+      ADMIN_SECRET
+    );
+    expect(
+      (
+        await req(
+          "/api/tasks",
+          { method: "POST", body: JSON.stringify({ title: "To resumed A", to_machine_id: "mac-a" }) },
+          ADMIN_SECRET
+        )
+      ).status
+    ).toBe(201);
+
+    // 全局阈值调到 30% -> mac-b (25%) 继承全局被拦；给 mac-b 单独设为 5% 后放行
+    await req(
+      "/api/admin/quota-policy",
+      { method: "PATCH", body: JSON.stringify({ stop_dispatch_below_pct: 30 }) },
+      ADMIN_SECRET
+    );
+    expect(
+      (
+        await req(
+          "/api/tasks",
+          { method: "POST", body: JSON.stringify({ title: "Global 30 blocks B", to_machine_id: "mac-b" }) },
+          ADMIN_SECRET
+        )
+      ).status
+    ).toBe(409);
+
+    await req(
+      "/api/machines/mac-b/quota-policy",
+      { method: "PATCH", body: JSON.stringify({ stop_dispatch_below_pct: 5 }) },
+      ADMIN_SECRET
+    );
+    expect(
+      (
+        await req(
+          "/api/tasks",
+          { method: "POST", body: JSON.stringify({ title: "Override 5 allows B", to_machine_id: "mac-b" }) },
+          ADMIN_SECRET
+        )
+      ).status
+    ).toBe(201);
+
+    // 设置未来停派时间窗 pause_until -> 409，清空后恢复
+    const futurePause = new Date(Date.now() + 600_000).toISOString();
+    await req(
+      "/api/machines/mac-b/quota-policy",
+      { method: "PATCH", body: JSON.stringify({ pause_until: futurePause }) },
+      ADMIN_SECRET
+    );
+    const windowBlocked = await req(
+      "/api/tasks",
+      { method: "POST", body: JSON.stringify({ title: "Window blocked", to_machine_id: "mac-b" }) },
+      ADMIN_SECRET
+    );
+    expect(windowBlocked.status).toBe(409);
+    expect(((await windowBlocked.json()) as { reason: string }).reason).toBe("pause_window");
+
+    await req(
+      "/api/machines/mac-b/quota-policy",
+      { method: "PATCH", body: JSON.stringify({ pause_until: null }) },
+      ADMIN_SECRET
+    );
+    expect(
+      (
+        await req(
+          "/api/tasks",
+          { method: "POST", body: JSON.stringify({ title: "After window cleared", to_machine_id: "mac-b" }) },
+          ADMIN_SECRET
+        )
+      ).status
+    ).toBe(201);
+  });
+
+  it("blocks gated machines from polling and claiming pending tasks, while healthy machines still claim 'any' tasks", async () => {
+    const keyLow = await registerMachine("mac-low", "Low Quota Node");
+    const keyOk = await registerMachine("mac-ok", "Healthy Node");
+    const resetAt = new Date(Date.now() + 3_600_000).toISOString();
+
+    // 初始双方额度健康
+    await req(
+      "/api/machines/heartbeat",
+      { method: "POST", body: JSON.stringify({ quota: { provider: "codex", remaining_pct: 60 } }) },
+      keyLow
+    );
+    await req(
+      "/api/machines/heartbeat",
+      { method: "POST", body: JSON.stringify({ quota: { provider: "codex", remaining_pct: 75 } }) },
+      keyOk
+    );
+
+    // 在健康时先排队一个定向任务和一个 any 抢单任务
+    const preQueuedRes = await req(
+      "/api/tasks",
+      { method: "POST", body: JSON.stringify({ title: "Pre-queued for mac-low", to_machine_id: "mac-low" }) },
+      ADMIN_SECRET
+    );
+    const { task: preQueuedTask } = (await preQueuedRes.json()) as { task: { id: string } };
+
+    const anyRes = await req(
+      "/api/tasks",
+      { method: "POST", body: JSON.stringify({ title: "Open pool task", to_machine_id: "any" }) },
+      ADMIN_SECRET
+    );
+    const { task: anyTask } = (await anyRes.json()) as { task: { id: string } };
+
+    // mac-low 额度跌至 5%（低于默认 10%）
+    await req(
+      "/api/machines/heartbeat",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          quota: { provider: "codex", remaining_pct: 5, reset_at: resetAt },
+        }),
+      },
+      keyLow
+    );
+
+    // 1. GET /api/tasks?status=pending&mine=1 对受限机器返回空队列 + dispatch_gate.blocked=true
+    const lowPollRes = await req("/api/tasks?status=pending&mine=1", {}, keyLow);
+    expect(lowPollRes.status).toBe(200);
+    const lowPoll = (await lowPollRes.json()) as {
+      tasks: unknown[];
+      dispatch_gate: { blocked: boolean; remaining_pct: number; reset_at: string };
+    };
+    expect(lowPoll.tasks).toEqual([]);
+    expect(lowPoll.dispatch_gate.blocked).toBe(true);
+    expect(lowPoll.dispatch_gate.remaining_pct).toBe(5);
+    expect(lowPoll.dispatch_gate.reset_at).toBe(resetAt);
+
+    // 2. 直接调用 POST /api/tasks/:id/claim 抢 any 任务和既有定向任务均被 409 拦截
+    const claimAnyBlocked = await req(`/api/tasks/${anyTask.id}/claim`, { method: "POST" }, keyLow);
+    expect(claimAnyBlocked.status).toBe(409);
+    expect(((await claimAnyBlocked.json()) as { code: string }).code).toBe("QUOTA_DISPATCH_BLOCKED");
+
+    const claimTargetedBlocked = await req(
+      `/api/tasks/${preQueuedTask.id}/claim`,
+      { method: "POST" },
+      keyLow
+    );
+    expect(claimTargetedBlocked.status).toBe(409);
+    expect(((await claimTargetedBlocked.json()) as { code: string }).code).toBe(
+      "QUOTA_DISPATCH_BLOCKED"
+    );
+
+    // 3. 健康机器 mac-ok 仍可正常拉取并抢单 any 任务
+    const okPoll = (await (await req("/api/tasks?status=pending&mine=1", {}, keyOk)).json()) as {
+      tasks: { id: string }[];
+      dispatch_gate: { blocked: boolean };
+    };
+    expect(okPoll.dispatch_gate.blocked).toBe(false);
+    expect(okPoll.tasks.map((t) => t.id)).toEqual([anyTask.id]);
+    expect((await req(`/api/tasks/${anyTask.id}/claim`, { method: "POST" }, keyOk)).status).toBe(200);
+
+    // 4. mac-low 额度重置恢复至 95% 后，可正常认领之前排队的定向任务
+    await req(
+      "/api/machines/heartbeat",
+      { method: "POST", body: JSON.stringify({ quota: { provider: "codex", remaining_pct: 95 } }) },
+      keyLow
+    );
+    const recoveredPoll = (await (
+      await req("/api/tasks?status=pending&mine=1", {}, keyLow)
+    ).json()) as { tasks: { id: string }[]; dispatch_gate: { blocked: boolean } };
+    expect(recoveredPoll.dispatch_gate.blocked).toBe(false);
+    expect(recoveredPoll.tasks.map((t) => t.id)).toEqual([preQueuedTask.id]);
+    expect(
+      (await req(`/api/tasks/${preQueuedTask.id}/claim`, { method: "POST" }, keyLow)).status
+    ).toBe(200);
+  });
+
+  it("evaluates active worker provider when multiple quotas are reported and honors payload provider hints", async () => {
+    const keyDual = await registerMachine("mac-dual", "Dual Engine Node");
+
+    await req(
+      "/api/machines/heartbeat",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          metadata: { worker: { exec: "claude" } },
+          quotas: [
+            { provider: "codex", remaining_pct: 4, window_label: "weekly" },
+            { provider: "claude", remaining_pct: 70, window_label: "5h" },
+          ],
+        }),
+      },
+      keyDual
+    );
+
+    // 活跃执行器为 claude (70%)，默认派发允许
+    const claudeTask = await req(
+      "/api/tasks",
+      { method: "POST", body: JSON.stringify({ title: "Default/Claude task", to_machine_id: "mac-dual" }) },
+      ADMIN_SECRET
+    );
+    expect(claudeTask.status).toBe(201);
+
+    // payload 显式指定 provider=codex 时仍按 codex (4%) 拦截 409
+    const codexTask = await req(
+      "/api/tasks",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          title: "Explicit Codex task",
+          to_machine_id: "mac-dual",
+          payload: JSON.stringify({ provider: "codex", instruction: "hello" }),
+        }),
+      },
+      ADMIN_SECRET
+    );
+    expect(codexTask.status).toBe(409);
+    expect(((await codexTask.json()) as { provider: string }).provider).toBe("codex");
+  });
+});

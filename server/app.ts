@@ -14,12 +14,25 @@ import {
   sha256Hex,
   timingSafeEqualSecret,
 } from "./crypto";
+import {
+  buildQuotaBlockedPayload,
+  buildQuotaPolicyView,
+  evaluateDispatchGate,
+  extractTaskPreferredProvider,
+  formatQuotaRow,
+  getGlobalQuotaPolicy,
+  normalizeQuotaInput,
+  saveGlobalQuotaPolicy,
+  validateQuotaPolicyPatch,
+} from "./quota";
 import type {
   AppVariables,
   BoardPostRow,
   Env,
+  GlobalQuotaPolicy,
   InboxMessageRow,
   JoinRequestRow,
+  MachineQuotaRow,
   MachineRow,
   TaskRow,
   TaskStatus,
@@ -31,6 +44,8 @@ const MACHINE_ID_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/;
 const ONLINE_WINDOW_MS = 5 * 60 * 1000;
 const JOIN_KEY_PICKUP_TTL_MS = 10 * 60 * 1000; // 批准后 10 分钟内有效，领完即焚
 const MAX_PENDING_JOIN_REQUESTS = 50;
+const MACHINE_SELECT_COLS =
+  "id, name, capabilities, metadata, last_seen_at, revoked_at, created_at, stop_dispatch_below_pct, dispatch_paused, pause_reason, pause_until";
 
 function sanitizeMachineId(raw: string): string {
   const cleaned = raw
@@ -105,19 +120,98 @@ function parseJsonSafe<T>(raw: string, fallback: T): T {
   }
 }
 
-function formatMachine(row: MachineRow) {
+const DEFAULT_GLOBAL_QUOTA_POLICY: GlobalQuotaPolicy = {
+  stop_dispatch_below_pct: 10,
+  dispatch_paused: false,
+  pause_reason: "",
+  pause_until: null,
+  updated_at: null,
+};
+
+function formatMachine(
+  row: MachineRow,
+  quotas: MachineQuotaRow[] = [],
+  globalPolicy: GlobalQuotaPolicy = DEFAULT_GLOBAL_QUOTA_POLICY
+) {
   const lastSeenMs = row.last_seen_at ? Date.parse(row.last_seen_at) : 0;
   const online =
     !row.revoked_at && lastSeenMs > 0 && Date.now() - lastSeenMs < ONLINE_WINDOW_MS;
+  const capabilities = parseJsonSafe<string[]>(row.capabilities, []);
+  const metadata = parseJsonSafe<Record<string, unknown>>(row.metadata, {});
+  const nowMs = Date.now();
+  const dispatchGate = evaluateDispatchGate(row, quotas, globalPolicy, {
+    metadata,
+    nowMs,
+  });
+  const formattedQuotas = quotas.map(formatQuotaRow);
+  const activeQuota = dispatchGate.provider
+    ? formattedQuotas.find((q) => q.provider === dispatchGate.provider) ??
+      formattedQuotas[0] ??
+      null
+    : formattedQuotas[0] ?? null;
+
   return {
     id: row.id,
     name: row.name,
-    capabilities: parseJsonSafe<string[]>(row.capabilities, []),
-    metadata: parseJsonSafe<Record<string, unknown>>(row.metadata, {}),
+    capabilities,
+    metadata,
     last_seen_at: row.last_seen_at,
     revoked_at: row.revoked_at,
     created_at: row.created_at,
     online,
+    quota: activeQuota,
+    quotas: formattedQuotas,
+    quota_policy: buildQuotaPolicyView(row, globalPolicy, nowMs),
+    dispatch_gate: dispatchGate,
+  };
+}
+
+function formatTask(row: TaskRow) {
+  return {
+    ...row,
+    forced: Boolean(row.forced),
+  };
+}
+
+async function loadMachineBundle(
+  db: D1Database,
+  machineId: string,
+  options?: { onlyActive?: boolean }
+) {
+  const sql = options?.onlyActive
+    ? `SELECT ${MACHINE_SELECT_COLS} FROM machines WHERE id = ? AND revoked_at IS NULL`
+    : `SELECT ${MACHINE_SELECT_COLS} FROM machines WHERE id = ?`;
+  const [machine, { results: quotas }, globalPolicy] = await Promise.all([
+    db.prepare(sql).bind(machineId).first<MachineRow>(),
+    db
+      .prepare("SELECT * FROM machine_quotas WHERE machine_id = ? ORDER BY reported_at DESC")
+      .bind(machineId)
+      .all<MachineQuotaRow>(),
+    getGlobalQuotaPolicy(db),
+  ]);
+  return { machine, quotas, globalPolicy };
+}
+
+async function loadAllMachinesBundle(db: D1Database, includeRevoked: boolean) {
+  const sql = includeRevoked
+    ? `SELECT ${MACHINE_SELECT_COLS} FROM machines ORDER BY created_at ASC`
+    : `SELECT ${MACHINE_SELECT_COLS} FROM machines WHERE revoked_at IS NULL ORDER BY created_at ASC`;
+  const [{ results: machines }, { results: allQuotas }, globalPolicy] = await Promise.all([
+    db.prepare(sql).all<MachineRow>(),
+    db.prepare("SELECT * FROM machine_quotas ORDER BY reported_at DESC").all<MachineQuotaRow>(),
+    getGlobalQuotaPolicy(db),
+  ]);
+  const quotasByMachine = new Map<string, MachineQuotaRow[]>();
+  for (const q of allQuotas) {
+    const list = quotasByMachine.get(q.machine_id);
+    if (list) list.push(q);
+    else quotasByMachine.set(q.machine_id, [q]);
+  }
+  return {
+    globalPolicy,
+    machines: machines.map((m) =>
+      formatMachine(m, quotasByMachine.get(m.id) ?? [], globalPolicy)
+    ),
   };
 }
 
@@ -429,13 +523,12 @@ export function createApp() {
       .bind(machineId, key, expiresAt, ts, requestId)
       .run();
 
-    const machine = await c.env.DB.prepare(
-      "SELECT id, name, capabilities, metadata, last_seen_at, revoked_at, created_at FROM machines WHERE id = ?"
-    )
-      .bind(machineId)
-      .first<MachineRow>();
+    const { machine, quotas, globalPolicy } = await loadMachineBundle(c.env.DB, machineId);
 
-    return c.json({ machine: formatMachine(machine!), request_id: requestId });
+    return c.json({
+      machine: formatMachine(machine!, quotas, globalPolicy),
+      request_id: requestId,
+    });
   });
 
   app.post("/api/join/requests/:id/reject", requireAdmin, async (c) => {
@@ -452,15 +545,12 @@ export function createApp() {
   });
 
   // =========================================================================
-  // Machines（机器注册、心跳、密钥轮换与吊销）
+  // Machines（机器注册、心跳、额度遥测、策略配置、密钥轮换与吊销）
   // =========================================================================
   app.get("/api/machines", async (c) => {
     const includeRevoked = c.req.query("include_revoked") === "1";
-    const sql = includeRevoked
-      ? "SELECT id, name, capabilities, metadata, last_seen_at, revoked_at, created_at FROM machines ORDER BY created_at ASC"
-      : "SELECT id, name, capabilities, metadata, last_seen_at, revoked_at, created_at FROM machines WHERE revoked_at IS NULL ORDER BY created_at ASC";
-    const { results } = await c.env.DB.prepare(sql).all<MachineRow>();
-    return c.json({ machines: results.map(formatMachine) });
+    const { machines } = await loadAllMachinesBundle(c.env.DB, includeRevoked);
+    return c.json({ machines });
   });
 
   app.post("/api/machines", requireAdmin, async (c) => {
@@ -497,13 +587,9 @@ export function createApp() {
       .bind(id, name, keyHash, JSON.stringify(capabilities), createdAt)
       .run();
 
-    const row = await c.env.DB.prepare(
-      "SELECT id, name, capabilities, metadata, last_seen_at, revoked_at, created_at FROM machines WHERE id = ?"
-    )
-      .bind(id)
-      .first<MachineRow>();
+    const { machine, quotas, globalPolicy } = await loadMachineBundle(c.env.DB, id);
 
-    return c.json({ machine: formatMachine(row!), key }, 201);
+    return c.json({ machine: formatMachine(machine!, quotas, globalPolicy), key }, 201);
   });
 
   app.post("/api/machines/:id/rotate-key", requireAdmin, async (c) => {
@@ -527,13 +613,9 @@ export function createApp() {
       .bind(id)
       .run();
 
-    const row = await c.env.DB.prepare(
-      "SELECT id, name, capabilities, metadata, last_seen_at, revoked_at, created_at FROM machines WHERE id = ?"
-    )
-      .bind(id)
-      .first<MachineRow>();
+    const { machine, quotas, globalPolicy } = await loadMachineBundle(c.env.DB, id);
 
-    return c.json({ machine: formatMachine(row!), key });
+    return c.json({ machine: formatMachine(machine!, quotas, globalPolicy), key });
   });
 
   app.post("/api/machines/:id/revoke", requireAdmin, async (c) => {
@@ -562,10 +644,53 @@ export function createApp() {
     }
 
     const body = await c.req
-      .json<{ capabilities?: string[]; metadata?: Record<string, unknown> }>()
-      .catch(() => ({} as { capabilities?: string[]; metadata?: Record<string, unknown> }));
+      .json<{
+        capabilities?: string[];
+        metadata?: Record<string, unknown>;
+        quota?: unknown;
+        quotas?: unknown;
+      }>()
+      .catch(
+        () =>
+          ({} as {
+            capabilities?: string[];
+            metadata?: Record<string, unknown>;
+            quota?: unknown;
+            quotas?: unknown;
+          })
+      );
 
     const ts = nowIso();
+    const { machine: currentMachine, globalPolicy } = await loadMachineBundle(
+      c.env.DB,
+      identity.id
+    );
+    if (!currentMachine) {
+      return c.json({ error: "Machine not found" }, 404);
+    }
+
+    const effectiveThreshold =
+      currentMachine.stop_dispatch_below_pct ?? globalPolicy.stop_dispatch_below_pct;
+
+    const rawQuotas: unknown[] = [];
+    if (body.quota !== undefined && body.quota !== null) {
+      rawQuotas.push(body.quota);
+    }
+    if (Array.isArray(body.quotas)) {
+      rawQuotas.push(...body.quotas);
+    } else if (body.quotas !== undefined && body.quotas !== null) {
+      return c.json({ error: "quotas must be an array" }, 400);
+    }
+
+    const normalizedQuotas = [];
+    for (const rawQuota of rawQuotas) {
+      const parsed = normalizeQuotaInput(rawQuota, effectiveThreshold, ts);
+      if (!parsed.ok) {
+        return c.json({ error: parsed.error }, 400);
+      }
+      normalizedQuotas.push(parsed.value);
+    }
+
     if (body.capabilities && body.metadata) {
       await c.env.DB.prepare(
         "UPDATE machines SET last_seen_at = ?, capabilities = ?, metadata = ? WHERE id = ?"
@@ -590,7 +715,120 @@ export function createApp() {
         .run();
     }
 
-    return c.json({ ok: true, last_seen_at: ts });
+    for (const q of normalizedQuotas) {
+      await c.env.DB.prepare(
+        `INSERT INTO machine_quotas
+          (machine_id, provider, remaining_pct, used_pct, window_label, reset_at, status, reported_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(machine_id, provider) DO UPDATE SET
+           remaining_pct = excluded.remaining_pct,
+           used_pct = excluded.used_pct,
+           window_label = excluded.window_label,
+           reset_at = excluded.reset_at,
+           status = excluded.status,
+           reported_at = excluded.reported_at`
+      )
+        .bind(
+          identity.id,
+          q.provider,
+          q.remaining_pct,
+          q.used_pct,
+          q.window_label,
+          q.reset_at,
+          q.status,
+          q.reported_at
+        )
+        .run();
+    }
+
+    const updated = await loadMachineBundle(c.env.DB, identity.id);
+    const formatted = formatMachine(updated.machine!, updated.quotas, updated.globalPolicy);
+
+    return c.json({
+      ok: true,
+      last_seen_at: ts,
+      quotas: formatted.quotas,
+      dispatch_gate: formatted.dispatch_gate,
+    });
+  });
+
+  // =========================================================================
+  // Quota Status & Stop-Dispatch Policy
+  // =========================================================================
+  app.get("/api/quota/status", async (c) => {
+    const includeRevoked = c.req.query("include_revoked") === "1";
+    const { globalPolicy, machines } = await loadAllMachinesBundle(
+      c.env.DB,
+      includeRevoked
+    );
+    return c.json({
+      global_policy: globalPolicy,
+      machines,
+    });
+  });
+
+  app.get("/api/quota-policy", async (c) => {
+    const policy = await getGlobalQuotaPolicy(c.env.DB);
+    return c.json({ policy });
+  });
+
+  app.get("/api/admin/quota-policy", requireAdmin, async (c) => {
+    const policy = await getGlobalQuotaPolicy(c.env.DB);
+    return c.json({ policy });
+  });
+
+  app.patch("/api/admin/quota-policy", requireAdmin, async (c) => {
+    const raw = await c.req.json().catch(() => null);
+    const saved = await saveGlobalQuotaPolicy(c.env.DB, raw, nowIso());
+    if (!saved.ok) {
+      return c.json({ error: saved.error }, 400);
+    }
+    return c.json({ policy: saved.policy });
+  });
+
+  app.patch("/api/machines/:id/quota-policy", requireAdmin, async (c) => {
+    const id = c.req.param("id");
+    const existing = await c.env.DB.prepare(
+      `SELECT ${MACHINE_SELECT_COLS} FROM machines WHERE id = ?`
+    )
+      .bind(id)
+      .first<MachineRow>();
+    if (!existing) {
+      return c.json({ error: "Machine not found" }, 404);
+    }
+
+    const raw = await c.req.json().catch(() => null);
+    const validated = validateQuotaPolicyPatch(raw, { allowNullThreshold: true });
+    if (!validated.ok) {
+      return c.json({ error: validated.error }, 400);
+    }
+
+    const patch = validated.patch;
+    const nextThreshold =
+      patch.stop_dispatch_below_pct !== undefined
+        ? patch.stop_dispatch_below_pct
+        : existing.stop_dispatch_below_pct;
+    const nextPaused =
+      patch.dispatch_paused !== undefined
+        ? patch.dispatch_paused
+          ? 1
+          : 0
+        : existing.dispatch_paused;
+    const nextReason =
+      patch.pause_reason !== undefined ? patch.pause_reason : existing.pause_reason;
+    const nextUntil =
+      patch.pause_until !== undefined ? patch.pause_until : existing.pause_until;
+
+    await c.env.DB.prepare(
+      `UPDATE machines
+       SET stop_dispatch_below_pct = ?, dispatch_paused = ?, pause_reason = ?, pause_until = ?
+       WHERE id = ?`
+    )
+      .bind(nextThreshold, nextPaused, nextReason, nextUntil, id)
+      .run();
+
+    const { machine, quotas, globalPolicy } = await loadMachineBundle(c.env.DB, id);
+    return c.json({ machine: formatMachine(machine!, quotas, globalPolicy) });
   });
 
   // =========================================================================
@@ -829,7 +1067,7 @@ export function createApp() {
   });
 
   // =========================================================================
-  // Tasks（任务收发与原子抢单状态机）
+  // Tasks（任务收发、额度门控与原子抢单状态机）
   // =========================================================================
   app.get("/api/tasks", async (c) => {
     const identity = c.get("identity");
@@ -846,11 +1084,28 @@ export function createApp() {
       params.push(status);
     }
 
+    let mineDispatchGate: ReturnType<typeof evaluateDispatchGate> | null = null;
     if (identity.role === "machine" && mine) {
-      clauses.push(
-        "(to_machine_id = ? OR claimed_by = ? OR (to_machine_id IS NULL AND status = 'pending'))"
+      const { machine, quotas, globalPolicy } = await loadMachineBundle(
+        c.env.DB,
+        identity.id
       );
-      params.push(identity.id, identity.id);
+      if (machine) {
+        mineDispatchGate = evaluateDispatchGate(machine, quotas, globalPolicy);
+      }
+
+      if (mineDispatchGate?.blocked) {
+        // 受额度/暂停门控拦截时，禁止返回普通待抢单任务；仅允许查看已认领/非 pending 或强派给本机的任务
+        clauses.push(
+          "((to_machine_id = ? AND (status != 'pending' OR forced = 1)) OR claimed_by = ?)"
+        );
+        params.push(identity.id, identity.id);
+      } else {
+        clauses.push(
+          "(to_machine_id = ? OR claimed_by = ? OR (to_machine_id IS NULL AND status = 'pending'))"
+        );
+        params.push(identity.id, identity.id);
+      }
     } else if (toFilter) {
       if (toFilter === "any") {
         clauses.push("to_machine_id IS NULL");
@@ -868,7 +1123,10 @@ export function createApp() {
       .bind(...params)
       .all<TaskRow>();
 
-    return c.json({ tasks: results });
+    return c.json({
+      tasks: results.map(formatTask),
+      ...(mineDispatchGate ? { dispatch_gate: mineDispatchGate } : {}),
+    });
   });
 
   app.post("/api/tasks", async (c) => {
@@ -879,6 +1137,7 @@ export function createApp() {
         payload?: string;
         to_machine_id?: string | null;
         priority?: number;
+        force?: boolean;
       }>()
       .catch(() => null);
 
@@ -887,28 +1146,36 @@ export function createApp() {
     const rawTarget = body?.to_machine_id?.trim() ?? "";
     const toMachineId = !rawTarget || rawTarget === "any" || rawTarget === "*" ? null : rawTarget;
     const priority = Number.isFinite(body?.priority) ? Number(body!.priority) : 0;
+    const force = body?.force === true;
 
     if (!title) {
       return c.json({ error: "Task title is required" }, 400);
     }
 
     if (toMachineId) {
-      const target = await c.env.DB.prepare(
-        "SELECT id FROM machines WHERE id = ? AND revoked_at IS NULL"
-      )
-        .bind(toMachineId)
-        .first();
+      const { machine: target, quotas, globalPolicy } = await loadMachineBundle(
+        c.env.DB,
+        toMachineId,
+        { onlyActive: true }
+      );
       if (!target) {
         return c.json({ error: "Target machine not found" }, 404);
+      }
+      const gate = evaluateDispatchGate(target, quotas, globalPolicy, {
+        preferredProvider: extractTaskPreferredProvider(payload),
+      });
+      if (gate.blocked && !force) {
+        return c.json(buildQuotaBlockedPayload(toMachineId, gate), 409);
       }
     }
 
     const id = generateId("tsk");
     const ts = nowIso();
+    const forcedFlag = force && Boolean(toMachineId) ? 1 : 0;
 
     await c.env.DB.prepare(
-      `INSERT INTO tasks (id, title, payload, from_type, from_id, from_name, to_machine_id, status, priority, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
+      `INSERT INTO tasks (id, title, payload, from_type, from_id, from_name, to_machine_id, status, priority, forced, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`
     )
       .bind(
         id,
@@ -919,6 +1186,7 @@ export function createApp() {
         identity.name,
         toMachineId,
         priority,
+        forcedFlag,
         ts,
         ts
       )
@@ -928,13 +1196,57 @@ export function createApp() {
       .bind(id)
       .first<TaskRow>();
 
-    return c.json({ task }, 201);
+    return c.json({ task: formatTask(task!) }, 201);
   });
 
   app.post("/api/tasks/:id/claim", async (c) => {
     const identity = c.get("identity");
     const id = c.req.param("id");
+    const body = await c.req
+      .json<{ force?: boolean }>()
+      .catch(() => ({} as { force?: boolean }));
     const ts = nowIso();
+
+    if (identity.role === "machine") {
+      const existing = await c.env.DB.prepare(
+        "SELECT status, to_machine_id, forced, payload FROM tasks WHERE id = ?"
+      )
+        .bind(id)
+        .first<{
+          status: TaskStatus;
+          to_machine_id: string | null;
+          forced: number;
+          payload: string;
+        }>();
+
+      if (!existing) {
+        return c.json({ error: "Task not found" }, 404);
+      }
+      if (
+        existing.status !== "pending" ||
+        (existing.to_machine_id !== null && existing.to_machine_id !== identity.id)
+      ) {
+        return c.json(
+          { error: "Task cannot be claimed (already claimed or assigned to another machine)" },
+          409
+        );
+      }
+
+      const { machine, quotas, globalPolicy } = await loadMachineBundle(
+        c.env.DB,
+        identity.id
+      );
+      if (machine) {
+        const gate = evaluateDispatchGate(machine, quotas, globalPolicy, {
+          preferredProvider: extractTaskPreferredProvider(existing.payload),
+        });
+        const allowedForcedTask =
+          existing.forced === 1 && existing.to_machine_id === identity.id;
+        if (gate.blocked && !allowedForcedTask && body?.force !== true) {
+          return c.json(buildQuotaBlockedPayload(identity.id, gate), 409);
+        }
+      }
+    }
 
     // 原子条件更新，防止多台电脑并发抢到同一任务
     const res =
@@ -966,7 +1278,7 @@ export function createApp() {
     const task = await c.env.DB.prepare("SELECT * FROM tasks WHERE id = ?")
       .bind(id)
       .first<TaskRow>();
-    return c.json({ task });
+    return c.json({ task: formatTask(task!) });
   });
 
   app.post("/api/tasks/:id/start", async (c) => {
@@ -994,7 +1306,7 @@ export function createApp() {
     const task = await c.env.DB.prepare("SELECT * FROM tasks WHERE id = ?")
       .bind(id)
       .first<TaskRow>();
-    return c.json({ task });
+    return c.json({ task: formatTask(task!) });
   });
 
   app.post("/api/tasks/:id/complete", async (c) => {
@@ -1026,7 +1338,7 @@ export function createApp() {
     const task = await c.env.DB.prepare("SELECT * FROM tasks WHERE id = ?")
       .bind(id)
       .first<TaskRow>();
-    return c.json({ task });
+    return c.json({ task: formatTask(task!) });
   });
 
   app.post("/api/tasks/:id/fail", async (c) => {
@@ -1058,7 +1370,7 @@ export function createApp() {
     const task = await c.env.DB.prepare("SELECT * FROM tasks WHERE id = ?")
       .bind(id)
       .first<TaskRow>();
-    return c.json({ task });
+    return c.json({ task: formatTask(task!) });
   });
 
   app.post("/api/tasks/:id/cancel", async (c) => {
@@ -1086,7 +1398,7 @@ export function createApp() {
     const task = await c.env.DB.prepare("SELECT * FROM tasks WHERE id = ?")
       .bind(id)
       .first<TaskRow>();
-    return c.json({ task });
+    return c.json({ task: formatTask(task!) });
   });
 
   // =========================================================================
