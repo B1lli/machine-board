@@ -1069,7 +1069,7 @@ export async function runCodexTask(codexBin, caps, prompt, options = {}) {
       runCwd,
       options.timeoutMs || 600_000,
       "Codex",
-      cleanCodexHome ? { CODEX_HOME: cleanCodexHome } : {}
+      cleanCodexHome ? { CODEX_HOME: cleanCodexHome, CODEX_CUA: "1" } : {}
     );
     let finalStdout = res.stdout;
     if (outputFile && fs.existsSync(outputFile)) {
