@@ -291,6 +291,12 @@ async function handleJoin(args) {
 
   const knock = await knockRes.json();
   fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  const execEngine =
+    typeof flags.exec === "string" && flags.exec.trim()
+      ? flags.exec.trim().toLowerCase()
+      : typeof flags.engine === "string" && flags.engine.trim()
+      ? flags.engine.trim().toLowerCase()
+      : "claude";
   const pendingState = {
     hub_url: hubUrl,
     request_id: knock.request_id,
@@ -298,6 +304,7 @@ async function handleJoin(args) {
     requested_machine_id: knock.requested_machine_id,
     capabilities,
     start_worker: Boolean(flags["start-worker"]),
+    exec_engine: execEngine,
     created_at: new Date().toISOString(),
   };
   fs.writeFileSync(PENDING_JOIN_PATH, JSON.stringify(pendingState, null, 2) + "\n", {
@@ -317,15 +324,15 @@ async function handleJoin(args) {
     });
     child.unref();
     console.log(
-      `⏳ 已转入后台自动等待管理员批准 (pid=${child.pid}，日志: ${JOIN_LOG_PATH})，前台安全返回，不会受命令超时影响。`
+      `⏳ 已转入后台持续等待管理员批准（最长 24 小时自动退出，pid=${child.pid}，日志: ${JOIN_LOG_PATH}）。`
     );
     console.log(
-      `   管理员在 ${hubUrl} 点「批准入网」后，后台会自动保存密钥${pendingState.start_worker ? "并拉起常驻 worker" : ""}。`
+      `   管理员在 ${hubUrl} 点「批准入网」后，后台会自动保存密钥${pendingState.start_worker ? `并自动拉起常驻 ${execEngine} worker（无需二次发 Prompt）` : ""}。`
     );
     return;
   }
 
-  console.log(`⏳ 请等待管理员在 ${hubUrl} 控制台点「批准入网」（最长等待 10 分钟）...`);
+  console.log(`⏳ 请等待管理员在 ${hubUrl} 控制台点「批准入网」（最长等待 24 小时）...`);
   await handleJoinWait();
 }
 
@@ -339,11 +346,14 @@ async function handleJoinWait() {
   }
 
   const log = (msg) => console.log(`[${new Date().toISOString()}] ${msg}`);
-  log(`join-wait started for ${pending.request_id} (${pending.requested_machine_id})`);
+  log(`join-wait started for ${pending.request_id} (${pending.requested_machine_id}), max_wait=24h`);
 
-  const deadline = Date.now() + 10 * 60 * 1000;
+  const startedAt = Date.now();
+  const deadline = startedAt + 24 * 60 * 60 * 1000;
   while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 3000));
+    const elapsedMs = Date.now() - startedAt;
+    const sleepMs = elapsedMs < 5 * 60 * 1000 ? 3000 : 10_000;
+    await new Promise((r) => setTimeout(r, sleepMs));
     try {
       const pollRes = await fetch(`${pending.hub_url}/api/join/poll`, {
         method: "POST",
@@ -392,7 +402,8 @@ async function handleJoinWait() {
         );
         log(`✅ 审批通过！已作为 '${poll.machine_id}' 正式入网，密钥已保存至 ${CONFIG_PATH}。`);
         if (pending.start_worker) {
-          await startWorkerDaemon([]);
+          const workerArgs = pending.exec_engine ? ["--exec", pending.exec_engine] : [];
+          await startWorkerDaemon(workerArgs);
         }
         return;
       }
@@ -401,7 +412,7 @@ async function handleJoinWait() {
     }
   }
 
-  log("⌛ 等待审批超时（10 分钟）。");
+  log("⌛ 等待审批超时（24 小时），自动停止。");
   process.exit(1);
 }
 

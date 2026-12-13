@@ -42,7 +42,7 @@ import type {
 
 const MACHINE_ID_RE = /^[a-z0-9][a-z0-9_-]{1,31}$/;
 const ONLINE_WINDOW_MS = 5 * 60 * 1000;
-const JOIN_KEY_PICKUP_TTL_MS = 10 * 60 * 1000; // 批准后 10 分钟内有效，领完即焚
+const JOIN_KEY_PICKUP_TTL_MS = 24 * 60 * 60 * 1000; // 批准后 24 小时内可领，领完即焚
 const MAX_PENDING_JOIN_REQUESTS = 50;
 const MACHINE_SELECT_COLS =
   "id, name, capabilities, metadata, last_seen_at, revoked_at, created_at, stop_dispatch_below_pct, dispatch_paused, pause_reason, pause_until";
