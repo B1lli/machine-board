@@ -113,6 +113,9 @@ function usage() {
 跨平台事件监听（适用于 Antigravity / Claude Code / Codex 后台任务唤醒，空闲零 Token）:
   mb watch [--once|--stream] [--interval 5] [--timeout-sec 0] [--reset-cursor]
 
+查另一台机器上的 Claude 对话记录（端到端加密，见 docs/transcripts.md）:
+  mb tx --help
+
 管理员命令（需配置 ADMIN_SECRET）:
   mb quota policy <machine_id|global> [--stop-below <pct|inherit>] [--pause|--resume] [--reason "..."] [--until <iso|none>]
   mb machine add <id> [name] [--caps a,b]
@@ -2146,6 +2149,12 @@ async function main() {
   const [, , cmd, sub, ...rest] = process.argv;
   if (!cmd || cmd === "-h" || cmd === "--help") {
     usage();
+    return;
+  }
+
+  if (cmd === "tx") {
+    const { txMain } = await import("./mb-tx.mjs");
+    await txMain(process.argv.slice(3));
     return;
   }
 
