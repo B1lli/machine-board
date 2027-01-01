@@ -5,7 +5,7 @@ import path from "node:path";
 import { createApp } from "../server/app";
 import { createTestD1 } from "./d1-shim";
 // @ts-ignore 无类型声明的单文件 CLI
-import { ask, hostTick, myKeys, open, query, seal } from "../cli/mb-tx.mjs";
+import { ask, hostTick, inScope, myKeys, open, query as rawQuery, seal } from "../cli/mb-tx.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "mbtx-"));
 const hostHome = path.join(root, "host");
@@ -14,6 +14,7 @@ const SID = "aaaaaaaa-1111-2222-3333-444444444444";
 const HIDDEN = "bbbbbbbb-1111-2222-3333-444444444444";
 const use = (h: string) => (process.env.MB_TX_HOME = h);
 let cfg: any;
+const query = (c: any, q: object, scope = ["*"]) => rawQuery(c, q, scope);
 
 const line = (uuid: string, type: string, content: unknown) =>
   JSON.stringify({ type, uuid, timestamp: "2027-01-01T00:00:00Z", message: { content } });
@@ -66,6 +67,33 @@ describe("mb tx", () => {
     expect(() => query({ ...cfg, filter_py: "" }, { op: "list" })).toThrow("过滤");
   });
 
+  it("only gives projects on the machine's list", () => {
+    const put = (dir: string, id: string) => {
+      const d = path.join(root, "projects", dir);
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, `${id}.jsonl`), line("x", "user", "margin elsewhere TITLE-OTHER"));
+    };
+    put("work-other", "cccccccc-1111-2222-3333-444444444444");
+    put("work-other--claude-worktrees-demo-fix", "dddddddd-1111-2222-3333-444444444444");
+    put("work-alpha--claude-worktrees-x", "eeeeeeee-1111-2222-3333-444444444444");
+    const only = (q: object, scope = ["demo"]) => rawQuery(cfg, q, scope);
+    const list = only({ op: "list" });
+    expect(list.sessions.map((s: any) => s.project)).toEqual(["demo"]);
+    expect(list.out_of_scope).toBe(3);
+    expect(JSON.stringify(list)).not.toContain("TITLE-OTHER");
+    expect(only({ op: "search", text: "elsewhere" }).hits).toHaveLength(0);
+    for (const op of ["read", "output"])
+      for (const session of ["cccccccc", "dddddddd"])
+        expect(() => only({ op, session, tool: "toolu_00000001" })).toThrow("放行范围");
+    expect(only({ op: "list" }, ["alpha"]).sessions.map((s: any) => s.session.slice(0, 8))).toEqual(["eeeeeeee"]);
+    expect(() => only({ op: "list" }, [])).toThrow("放行范围");
+    expect(inScope("-private-tmp-demo", ["demo"])).toBe(false);
+    expect(inScope("work-demonstration", ["demo"])).toBe(false);
+    expect(inScope("-private-tmp-demo", ["*"])).toBe(true);
+    for (const d of ["work-other", "work-other--claude-worktrees-demo-fix", "work-alpha--claude-worktrees-x"])
+      fs.rmSync(path.join(root, "projects", d), { recursive: true });
+  });
+
   it("goes through the board encrypted, only for allowed machines, and leaves nothing behind", async () => {
     const env = { DB: createTestD1(), ADMIN_SECRET: "test-admin-secret-0123456789abcdef" };
     const app = createApp();
@@ -111,6 +139,8 @@ describe("mb tx", () => {
 
     await expect(run({ op: "list" })).rejects.toThrow("允许名单");
     save(hostHome, { ...cfg, allow: { peerb: peerPub } });
+    await expect(run({ op: "list" })).rejects.toThrow("放行范围");
+    save(hostHome, { ...cfg, allow: { peerb: { key: peerPub, projects: ["demo"] } } });
     expect((await run({ op: "search", text: "margin" })).hits.length).toBe(2);
     expect(seen.join("")).not.toContain("margin");
     use(hostHome);

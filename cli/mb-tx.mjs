@@ -264,26 +264,40 @@ function excludedMap(cfg) {
 }
 const reasonFor = (excluded, id) => Object.entries(excluded).find(([k]) => id.startsWith(k))?.[1];
 
-function select(q) {
+/**
+ * 放行范围：按“所属项目目录”判断。工作树目录算到它的主项目头上（工作树自己的名字不算数）；
+ * 不在用户主目录下的（临时目录等）说不清属于谁，只有 '*' 才给。
+ */
+const slug = (s) => String(s).replace(/[^A-Za-z0-9]+/g, "-").replace(/^-+|-+$/g, "").toLowerCase();
+export function inScope(project, scope = []) {
+  if (scope.includes("*")) return true;
+  if (project.startsWith("-") || project === "~") return false;
+  const owner = `-${slug(project.split("--claude-worktrees-")[0])}-`;
+  return scope.some((p) => slug(p) && owner.includes(`-${slug(p)}-`));
+}
+
+function select(q, scope) {
   const since = q.days ? Date.now() - Number(q.days) * 86400000 : 0;
   const proj = String(q.project || "").toLowerCase();
   const sid = String(q.session || "");
   return listFiles().filter(
-    (f) => f.mtime >= since && f.project.toLowerCase().includes(proj) && f.id.startsWith(sid)
+    (f) => inScope(f.project, scope) && f.mtime >= since && f.project.toLowerCase().includes(proj) && f.id.startsWith(sid)
   );
 }
 
-function one(q, excluded) {
+function one(q, excluded, scope) {
   if (!/^[0-9a-f-]{6,36}$/i.test(String(q.session || ""))) throw new Error("session 要给对话 id（至少前 6 位）");
-  const found = select({ session: q.session });
-  if (!found.length) throw new Error("没有这条对话");
+  const found = select({ session: q.session }, scope);
+  if (!found.length) throw new Error("这条对话不在放行范围（或没有这条）");
   if (found.length > 1) throw new Error("id 前缀对上了多条，给长一点");
   const why = reasonFor(excluded, found[0].id);
   if (why) throw new Error(`这条对话不给：${why}`);
   return found[0];
 }
 
-export function query(cfg, q) {
+export function query(cfg, q, scope = []) {
+  if (!scope.length) throw new Error("不在放行范围：本机没给你放行任何项目");
+  const outOfScope = listFiles().filter((f) => !inScope(f.project, scope)).length;
   const excluded = excludedMap(cfg);
 
   if (q.op === "list") {
@@ -291,7 +305,7 @@ export function query(cfg, q) {
     const limit = Math.min(Number(q.limit) || 40, 100);
     const rows = [];
     const held = [];
-    for (const f of select(q)) {
+    for (const f of select(q, scope)) {
       if (rows.length >= limit) break;
       const why = reasonFor(excluded, f.id);
       if (why) {
@@ -311,7 +325,7 @@ export function query(cfg, q) {
         kb: Math.round(r.f.size / 1024),
       }))
       .filter((s) => !want || s.title.toLowerCase().includes(want));
-    return { sessions, not_given: held };
+    return { sessions, not_given: held, out_of_scope: outOfScope };
   }
 
   if (q.op === "search") {
@@ -319,7 +333,7 @@ export function query(cfg, q) {
     if (!words.length) throw new Error("要给关键词");
     const limit = Math.min(Number(q.limit) || 20, 50);
     const escaped = words.map((w) => JSON.stringify(w).slice(1, -1));
-    const files = select({ days: 30, ...q });
+    const files = select({ days: 30, ...q }, scope);
     const t0 = Date.now();
     const candidates = [];
     const held = [];
@@ -364,11 +378,11 @@ export function query(cfg, q) {
         context: texts[i].slice(Math.max(at - 200, 0), at + 300),
       });
     });
-    return { hits, scanned_files: scanned, total_files: files.length, complete: scanned === files.length, not_given: held };
+    return { hits, scanned_files: scanned, total_files: files.length, complete: scanned === files.length, not_given: held, out_of_scope: outOfScope };
   }
 
   if (q.op === "read") {
-    const f = one(q, excluded);
+    const f = one(q, excluded, scope);
     const tail = q.from === undefined ? Math.min(Number(q.tail) || 20, 200) : 0;
     const from = Number(q.from) || 0;
     const window = [];
@@ -404,7 +418,7 @@ export function query(cfg, q) {
   }
 
   if (q.op === "output") {
-    const f = one(q, excluded);
+    const f = one(q, excluded, scope);
     const id = String(q.tool || "");
     if (!/^[A-Za-z0-9_-]{8,}$/.test(id)) throw new Error("tool 要给命令编号");
     let input = null;
@@ -485,7 +499,7 @@ export async function hostTick(api, me, done) {
     if (answered) continue;
     const who = p.author_id;
     const title = `tx1 r ${who} ${t.tid}`;
-    const peer = cfg.allow[who];
+    const { key: peer, projects: scope = [] } = cfg.allow[who]?.key ? cfg.allow[who] : { key: cfg.allow[who] };
     if (!peer) {
       audit({ who, result: "拒绝：不在允许名单" });
       await api("/api/board", "POST", { title, content: "DENY 你不在本机的允许名单里" });
@@ -503,7 +517,7 @@ export async function hostTick(api, me, done) {
     if (!(Math.abs(Date.now() - q.ts) < MAX_SKEW_MS)) continue; // 旧请求重放，不理
     let answer;
     try {
-      answer = { ok: true, data: query(cfg, q) };
+      answer = { ok: true, data: query(cfg, q, scope) };
     } catch (e) {
       answer = { ok: false, error: e.code ? "本机读取出错" : e.message };
     }
@@ -595,7 +609,8 @@ const HELP = `mb tx — 查另一台机器上的 Claude 对话（加密，不花
 
 被查的一方:
   mb tx filter <过滤脚本.py>                  脚本要提供 red(文本)，可带 SKIP={id前缀:原因}
-  mb tx allow <机器id> <公钥>   |  mb tx deny <机器id>
+  mb tx allow <机器id> <公钥> --project <目录名片段> [--project ...]   （要全部写 --project '*'）
+  mb tx deny <机器id>
   mb tx exclude <对话id前缀> <原因>
   mb tx serve [--daemon]  |  mb tx status  |  mb tx stop  |  mb tx log`;
 
@@ -612,6 +627,7 @@ function print(op, data) {
     console.log(`\n共 ${data.total} 条。${n ? `接着读: mb tx read ${data.session.slice(0, 13)} --from ${n.from}${n.offset ? ` --offset ${n.offset}` : ""}` : "已到最新。"}`);
   }
   if (op === "output") console.log(data.output + (data.next ? `\n[还有，--offset ${data.next.offset}]` : ""));
+  if (data.out_of_scope) console.log(`另有 ${data.out_of_scope} 个对话不在放行范围。`);
   for (const h of data.not_given || []) console.log(`不给：${h.session}（${h.reason}）`);
 }
 
@@ -619,10 +635,14 @@ export async function txMain(argv) {
   const [cmd, ...rest] = argv;
   const flags = {};
   const args = [];
+  const projects = [];
   for (let i = 0; i < rest.length; i++) {
     if (!rest[i].startsWith("--")) args.push(rest[i]);
     else if (["--json", "--daemon"].includes(rest[i])) flags[rest[i].slice(2)] = true;
-    else flags[rest[i].slice(2)] = rest[++i];
+    else {
+      flags[rest[i].slice(2)] = rest[++i];
+      if (rest[i - 1] === "--project" && rest[i]) projects.push(rest[i]);
+    }
   }
   const cfg = loadConfig();
 
@@ -630,9 +650,11 @@ export async function txMain(argv) {
   if (cmd === "host" || cmd === "allow") {
     const [id, key] = args;
     if (!id || !key) throw new Error(`用法: mb tx ${cmd} <机器id> <公钥>`);
-    cfg[cmd === "host" ? "hosts" : "allow"][id] = key;
+    if (cmd === "host") cfg.hosts[id] = key;
+    else cfg.allow[id] = { key, projects };
     saveConfig(cfg);
-    return console.log("记下了");
+    if (cmd === "host") return console.log("记下了");
+    return console.log(projects.length ? `记下了，放行项目：${projects.join(", ")}` : "记下了，但没写 --project：什么都不会给");
   }
   if (cmd === "deny") {
     delete cfg.allow[args[0]];
@@ -663,7 +685,8 @@ export async function txMain(argv) {
   if (cmd === "status") {
     const s = running();
     console.log(s ? `在跑：pid ${s.pid}，身份 ${s.me}，${Math.round((Date.now() - s.polled) / 1000)} 秒前查过 board` : "没在跑");
-    return console.log(`允许名单：${Object.keys(cfg.allow).join(", ") || "（空）"}`);
+    const allowed = Object.entries(cfg.allow).map(([id, a]) => `${id} [${a.projects?.join(", ") || "未放行任何项目"}]`);
+    return console.log(`允许名单：${allowed.join("; ") || "（空）"}`);
   }
   if (cmd === "stop") {
     const s = running();
